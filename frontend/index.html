@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShieldPosture — Know your site's security grade</title>
+<meta name="description" content="Defensive, read-only website security posture scanner: HTTPS/TLS, security headers, cookies, DNS email authentication. Grade A–F with fixes.">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="shield" aria-hidden="true">🛡</span> ShieldPosture</div>
+  <nav><a href="#checks">What it checks</a><a href="#how">How scoring works</a></nav>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Know your site's<br><span class="grad">security grade.</span></h1>
+    <p class="sub">Enter a domain you own or are authorised to test. ShieldPosture runs
+    read-only, public checks — HTTPS/TLS, security headers, cookie flags, DNS email
+    authentication — and grades the configuration A–F with a fix for every finding.</p>
+
+    <form id="scan-form" class="scanbar">
+      <input id="domain" type="text" placeholder="example.com" autocomplete="off"
+             spellcheck="false" aria-label="Domain to scan" required>
+      <button type="submit" id="scan-btn">Scan</button>
+    </form>
+    <p class="examples">Try one of mine:
+      <button type="button" class="chip" data-domain="snake-menia.pages.dev">Snake Mania</button>
+      <button type="button" class="chip" data-domain="sentinelops-e4b.pages.dev">SentinelOps</button>
+      <button type="button" class="chip" data-domain="portfolio.mdirfanmahmud537.workers.dev">Portfolio</button>
+    </p>
+    <p class="ethics">Defensive use only — only scan sites you own or are authorised to test.
+    No exploitation, no port scanning, no credential checks.</p>
+    <p id="status" class="status" role="status"></p>
+  </section>
+
+  <section id="result" class="result hidden" aria-live="polite">
+    <div class="result-head card">
+      <div class="dial-wrap">
+        <svg class="dial" viewBox="0 0 120 120" role="img" aria-label="Overall score">
+          <circle class="dial-bg" cx="60" cy="60" r="52"></circle>
+          <circle id="dial-arc" class="dial-arc" cx="60" cy="60" r="52"></circle>
+        </svg>
+        <div class="dial-center"><div id="grade" class="grade">–</div><div id="score" class="score"></div></div>
+      </div>
+      <div class="result-meta">
+        <h2 id="result-domain"></h2>
+        <p id="result-note" class="muted"></p>
+        <div id="categories" class="categories"></div>
+        <button id="export" type="button" class="ghost">Export JSON</button>
+      </div>
+    </div>
+    <div id="findings" class="findings"></div>
+  </section>
+
+  <section id="checks" class="info">
+    <h2>What it checks</h2>
+    <div class="grid">
+      <div class="card"><h3>HTTPS / TLS · 30 pts</h3><p>HTTPS works, HTTP→HTTPS redirect, certificate validity, expiry margin, hostname match, TLS version.</p></div>
+      <div class="card"><h3>Security headers · 35 pts</h3><p>HSTS, Content-Security-Policy, nosniff, clickjacking protection, Referrer-Policy, Permissions-Policy.</p></div>
+      <div class="card"><h3>Cookies · 10 pts</h3><p>Secure, HttpOnly and SameSite flags on cookies the homepage sets. Values are never stored.</p></div>
+      <div class="card"><h3>DNS / email · 20 pts</h3><p>SPF, DMARC policy strength and CAA records — how hard your domain is to spoof.</p></div>
+      <div class="card"><h3>Exposure · 5 pts</h3><p>security.txt contact path and whether the Server banner leaks a version.</p></div>
+      <div class="card"><h3>What it does not do</h3><p>No exploitation, no port scanning, no crawling, no login attempts. A grade is a configuration score, not a guarantee.</p></div>
+    </div>
+  </section>
+
+  <section id="how" class="info">
+    <h2>How scoring works</h2>
+    <p class="muted">Transparent weighted rules totalling 100 points. A ≥ 90 · B ≥ 80 · C ≥ 65 ·
+    D ≥ 50 · E ≥ 35 · F &lt; 35. Every finding shows what was observed, why it matters,
+    and a copy-paste fix.</p>
+  </section>
+</main>
+
+<footer>
+  <p>ShieldPosture · built by Md Irfan Mahmud · defensive (blue-team) configuration audit ·
+  scan only sites you own or are authorised to test.</p>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
