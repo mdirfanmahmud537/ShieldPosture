@@ -35,9 +35,9 @@ The author's own sites, scanned with this build — full JSON in
 
 | Site | Score | Grade | Notes |
 | --- | ---: | :---: | --- |
-| snake-menia.pages.dev | 72 | C | Full header marks; DNS points unavailable on a `pages.dev` subdomain (no SPF/DMARC/CAA control), no security.txt |
-| sentinelops-e4b.pages.dev | 72 | C | CSP present but allows unsafe script execution; same subdomain DNS limit |
-| portfolio.mdirfanmahmud537.workers.dev | 67 | C | Same CSP note; same subdomain DNS limit |
+| snake-menia.pages.dev | 77 | C | Full header marks; DNS points unavailable on a `pages.dev` subdomain (no SPF/DMARC/CAA control), no security.txt |
+| sentinelops-e4b.pages.dev | 77 | C | Full header marks; same subdomain DNS limit, no security.txt |
+| portfolio.mdirfanmahmud537.workers.dev | 72 | C | HTTP does not redirect to HTTPS; same subdomain DNS limit, no security.txt |
 
 Grades on platform subdomains are capped by the DNS category, which only the
 parent-domain owner can configure — the scanner reports that honestly instead
@@ -52,7 +52,7 @@ Browser ──► Static frontend (HTML/CSS/JS, served by FastAPI)
             FastAPI ──► Scanner engine (pure, unit-tested)
                           ├─ validation.py  domain syntax + SSRF guard
                           ├─ scanner.py     TLS handshake, SSRF-safe fetch,
-                          │                 DNS (dnspython, DoH fallback)
+                          │                 DNS (DoH, dnspython fallback)
                           └─ checks.py      header/cookie/DNS/TLS rules,
                                             weighted scoring A–F
 ```
@@ -80,13 +80,15 @@ built in, not bolted on:
   back to DNS-over-HTTPS and those answers are validated identically.
   Outbound connections honour `HTTPS_PROXY` CONNECT tunnels — still to the
   validated IP, never to an unvalidated name.
-- **Abuse limits:** per-IP rate limiting (default 10 scans/minute), strict
-  connect/read timeouts, 256 KB response cap, max 5 redirects, one homepage
-  fetch + one security.txt fetch + DNS TXT/CAA lookups per scan. No crawling.
+- **Abuse limits:** per-IP rate limiting (default 10 scans/minute, cache
+  hits excluded), strict connect/read timeouts, 256 KB response cap, max 5
+  redirects per fetch. One scan is a handful of requests: an HTTP redirect
+  probe, TLS handshakes, the homepage, `security.txt`, and SPF/DMARC/CAA
+  lookups. No crawling.
 - **No credential handling:** the tool never asks for or stores passwords or
   tokens; cookie *names and flags only* are read, values discarded.
-- **Own hardening:** the app serves CSP, `nosniff`, `X-Frame-Options: DENY`,
-  Referrer-Policy and Permissions-Policy on itself. No secrets in the repo;
+- **Own hardening:** the app serves HSTS, CSP, `nosniff`,
+  `X-Frame-Options: DENY`, Referrer-Policy and Permissions-Policy on itself. No secrets in the repo;
   configuration is via environment variables (see `.env.example`).
 
 ## Run locally
@@ -108,7 +110,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests -q
 ```
 
-52 tests cover the scoring engine and grade bands, header/cookie parsing
+81 tests cover the scoring engine and grade bands, header/cookie parsing
 (including that cookie values are discarded), SPF/DMARC/CAA rules, TLS and
 hostname matching, domain validation, and the SSRF IP guard.
 

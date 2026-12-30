@@ -7,7 +7,6 @@ Grades: A >= 90, B >= 80, C >= 65, D >= 50, E >= 35, F < 35.
 """
 from __future__ import annotations
 
-import fnmatch
 from dataclasses import dataclass, field
 
 CATEGORY_WEIGHTS = {"tls": 30, "headers": 35, "cookies": 10, "dns": 20, "exposure": 5}
@@ -38,16 +37,26 @@ def grade_for(score: float) -> str:
 
 
 def score_findings(findings: list[Finding]) -> dict:
-    total = round(sum(f.points for f in findings), 1)
     categories = {}
     for cat, weight in CATEGORY_WEIGHTS.items():
-        earned = round(sum(f.points for f in findings if f.category == cat), 1)
+        earned = round(min(weight, max(0.0, sum(
+            f.points for f in findings if f.category == cat))), 1)
         categories[cat] = {
             "score": earned,
             "max": weight,
             "percent": round(100 * earned / weight) if weight else 0,
         }
+    total = round(min(100.0, max(0.0, sum(c["score"] for c in categories.values()))), 1)
     return {"score": total, "grade": grade_for(total), "categories": categories}
+
+
+def _csp_directives(csp: str) -> dict[str, list[str]]:
+    directives: dict[str, list[str]] = {}
+    for part in csp.split(";"):
+        tokens = part.strip().lower().split()
+        if tokens:
+            directives.setdefault(tokens[0], tokens[1:])
+    return directives
 
 
 # ---------------------------------------------------------------- headers
@@ -60,40 +69,53 @@ def check_headers(headers: dict) -> list[Finding]:
     out: list[Finding] = []
 
     hsts = _h(h, "strict-transport-security")
-    max_age = 0
+    max_age = None
     for part in hsts.split(";"):
-        if "max-age" in part:
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip().lower() == "max-age":
             try:
-                max_age = int(part.split("=", 1)[1].strip().strip('"'))
-            except (ValueError, IndexError):
-                pass
-    if hsts and max_age >= 15552000:  # >= 180 days
+                max_age = int(value.strip().strip('"'))
+            except ValueError:
+                max_age = None
+            break  # browsers honour the first max-age directive
+    if hsts and max_age is not None and max_age >= 15552000:  # >= 180 days
         out.append(Finding("hsts", "headers", "HSTS enabled", "pass", 8, 8,
                            f"Strict-Transport-Security is set (max-age={max_age}).",
                            "Browsers will refuse plain HTTP for this site, blocking downgrade attacks."))
-    elif hsts:
+    elif hsts and max_age:
         out.append(Finding("hsts", "headers", "HSTS max-age too short", "warn", 4, 8,
                            f"HSTS is set but max-age={max_age} is under 180 days.",
                            "Short HSTS windows leave gaps where a downgrade attack can work.",
                            "Raise max-age to at least one year.",
                            "Strict-Transport-Security: max-age=31536000; includeSubDomains"))
     else:
-        out.append(Finding("hsts", "headers", "HSTS missing", "fail", 0, 8,
-                           "No Strict-Transport-Security header.",
+        out.append(Finding("hsts", "headers", "HSTS missing or disabled", "fail", 0, 8,
+                           "No Strict-Transport-Security header, or max-age=0 disables it.",
                            "Visitors can be downgraded to plain HTTP by a network attacker.",
                            "Add the HSTS header on HTTPS responses.",
                            "Strict-Transport-Security: max-age=31536000; includeSubDomains"))
 
     csp = _h(h, "content-security-policy")
-    if csp and "unsafe-inline" not in csp and "unsafe-eval" not in csp:
+    directives = _csp_directives(csp)
+    # Effective script policy: script-src, else default-src. unsafe-inline in
+    # style-src alone does not weaken script execution and must not be flagged.
+    script_src = directives.get("script-src", directives.get("default-src"))
+    if csp and script_src is not None and not (
+            {"'unsafe-inline'", "'unsafe-eval'", "*"} & set(script_src)):
         out.append(Finding("csp", "headers", "Content-Security-Policy present", "pass", 10, 10,
-                           "A CSP header is set without unsafe-inline/unsafe-eval.",
+                           "A CSP header restricts scripts without unsafe-inline/unsafe-eval.",
                            "CSP limits where scripts can load from, blunting XSS impact."))
-    elif csp:
+    elif csp and script_src is not None:
         out.append(Finding("csp", "headers", "CSP allows unsafe script execution", "warn", 5, 10,
-                           "CSP is set but includes 'unsafe-inline' or 'unsafe-eval'.",
+                           "The script policy includes 'unsafe-inline', 'unsafe-eval' or *.",
                            "Those allowances let injected inline scripts run, weakening XSS defence.",
                            "Move inline scripts to files and drop the unsafe allowances.",
+                           "Content-Security-Policy: default-src 'self'; script-src 'self'"))
+    elif csp:
+        out.append(Finding("csp", "headers", "CSP does not restrict scripts", "warn", 3, 10,
+                           "A CSP header is set but has no script-src or default-src.",
+                           "Without a script policy, CSP does not blunt XSS script execution.",
+                           "Add a restrictive default-src/script-src.",
                            "Content-Security-Policy: default-src 'self'; script-src 'self'"))
     else:
         out.append(Finding("csp", "headers", "Content-Security-Policy missing", "fail", 0, 10,
@@ -114,7 +136,11 @@ def check_headers(headers: dict) -> list[Finding]:
                        "" if xcto == "nosniff" else "X-Content-Type-Options: nosniff"))
 
     frame = _h(h, "x-frame-options").upper()
-    frame_ok = frame in ("DENY", "SAMEORIGIN") or "frame-ancestors" in csp.lower()
+    ancestors = directives.get("frame-ancestors")
+    # frame-ancestors * (or a bare scheme) allows framing by anyone: no protection.
+    ancestors_ok = bool(ancestors) and not (
+        {"*", "http:", "https:"} & set(ancestors))
+    frame_ok = frame in ("DENY", "SAMEORIGIN") or ancestors_ok
     out.append(Finding("frame", "headers",
                        "Clickjacking protection present" if frame_ok else "Clickjacking protection missing",
                        "pass" if frame_ok else "fail", 5 if frame_ok else 0, 5,
@@ -125,8 +151,12 @@ def check_headers(headers: dict) -> list[Finding]:
                        "" if frame_ok else "X-Frame-Options: DENY"))
 
     ref = _h(h, "referrer-policy").lower()
-    ref_ok = ref in ("no-referrer", "same-origin", "strict-origin",
-                     "strict-origin-when-cross-origin", "no-referrer-when-downgrade")
+    known_ref = ("no-referrer", "same-origin", "strict-origin",
+                 "strict-origin-when-cross-origin", "no-referrer-when-downgrade",
+                 "origin", "origin-when-cross-origin", "unsafe-url")
+    ref_tokens = [t.strip() for t in ref.split(",") if t.strip() in known_ref]
+    ref_effective = ref_tokens[-1] if ref_tokens else ""
+    ref_ok = ref_effective in known_ref[:5]
     out.append(Finding("referrer", "headers",
                        "Referrer-Policy set" if ref_ok else "Referrer-Policy missing/weak",
                        "pass" if ref_ok else "warn", 4 if ref_ok else 0, 4,
@@ -136,14 +166,15 @@ def check_headers(headers: dict) -> list[Finding]:
                        "" if ref_ok else "Referrer-Policy: strict-origin-when-cross-origin"))
 
     perm = _h(h, "permissions-policy")
+    perm_ok = bool(perm) and ("=()" in perm.replace(" ", "") or "=(self)" in perm.replace(" ", ""))
     out.append(Finding("permissions", "headers",
-                       "Permissions-Policy set" if perm else "Permissions-Policy missing",
-                       "pass" if perm else "warn", 3 if perm else 0, 3,
-                       "Browser features (camera, mic, geolocation) are restricted." if perm
+                       "Permissions-Policy set" if perm_ok else "Permissions-Policy missing/weak",
+                       "pass" if perm_ok else "warn", 3 if perm_ok else 0, 3,
+                       "Browser features (camera, mic, geolocation) are restricted." if perm_ok
                        else "No Permissions-Policy header.",
                        "Restricting powerful browser features limits damage from injected content.",
-                       "" if perm else "Disable features you do not use.",
-                       "" if perm else "Permissions-Policy: camera=(), microphone=(), geolocation=()"))
+                       "" if perm_ok else "Disable features you do not use.",
+                       "" if perm_ok else "Permissions-Policy: camera=(), microphone=(), geolocation=()"))
     return out
 
 
@@ -156,9 +187,13 @@ def parse_cookie_flags(set_cookie_values: list[str]) -> list[dict]:
         if not parts or "=" not in parts[0]:
             continue
         name = parts[0].split("=", 1)[0].strip()
-        attrs = {p.lower() for p in parts[1:]}
+        if not name:
+            continue
+        attrs = {p.split("=", 1)[0].strip().lower() for p in parts[1:]}
         samesite = next((p.split("=", 1)[1].strip().lower()
-                         for p in parts[1:] if p.lower().startswith("samesite=")), None)
+                         for p in parts[1:]
+                         if p.split("=", 1)[0].strip().lower() == "samesite"
+                         and "=" in p), None)
         cookies.append({
             "name": name,
             "secure": "secure" in attrs,
@@ -168,7 +203,14 @@ def parse_cookie_flags(set_cookie_values: list[str]) -> list[dict]:
     return cookies
 
 
-def check_cookies(cookies: list[dict]) -> list[Finding]:
+def check_cookies(cookies: list[dict], observed: bool = True) -> list[Finding]:
+    if not observed:
+        # Homepage could not be fetched: cookie posture is unknown, not perfect.
+        return [Finding("cookies-unknown", "cookies", "Cookies could not be checked",
+                        "warn", 0, 10,
+                        "The homepage fetch failed, so cookie flags are unknown.",
+                        "Unknown must not score as configured.",
+                        "Make sure the homepage answers on HTTPS, then rescan.")]
     if not cookies:
         return [Finding("cookies-none", "cookies", "No cookies set on homepage", "pass", 10, 10,
                         "The homepage sets no cookies, so there is nothing to misconfigure.",
@@ -200,23 +242,37 @@ def check_cookies(cookies: list[dict]) -> list[Finding]:
 def check_dns(txt_records: list[str], dmarc_records: list[str],
               caa_records: list[str]) -> list[Finding]:
     out: list[Finding] = []
-    spf = [r for r in txt_records if r.lower().startswith("v=spf1")]
-    if spf and ("-all" in spf[0] or "~all" in spf[0]):
-        out.append(Finding("spf", "dns", "SPF record present", "pass", 7, 7,
-                           f"SPF: {spf[0][:120]}",
-                           "SPF lists which servers may send mail for your domain, reducing spoofing."))
-    elif spf and "+all" in spf[0]:
-        out.append(Finding("spf", "dns", "SPF allows anyone (+all)", "fail", 1, 7,
-                           f"SPF: {spf[0][:120]}",
-                           "+all authorises every server on the internet to send as you.",
-                           "End the record with -all (hard fail) or ~all (soft fail).",
+    spf = [r for r in txt_records
+           if r.strip().lower() == "v=spf1" or r.strip().lower().startswith("v=spf1 ")]
+    if len(spf) > 1:
+        out.append(Finding("spf", "dns", "Multiple SPF records (invalid)", "fail", 1, 7,
+                           f"{len(spf)} v=spf1 TXT records found; receivers treat this as an error.",
+                           "RFC 7208 allows exactly one SPF record per domain.",
+                           "Merge them into a single v=spf1 record.",
                            "v=spf1 include:_spf.your-provider.com -all"))
     elif spf:
-        out.append(Finding("spf", "dns", "SPF present but no -all/~all", "warn", 4, 7,
-                           f"SPF: {spf[0][:120]}",
-                           "Without an all-mechanism, receivers cannot judge unauthorised senders.",
-                           "End the record with -all.",
-                           "v=spf1 include:_spf.your-provider.com -all"))
+        tokens = spf[0].lower().split()
+        if "-all" in tokens or "~all" in tokens:
+            out.append(Finding("spf", "dns", "SPF record present", "pass", 7, 7,
+                               f"SPF: {spf[0][:120]}",
+                               "SPF lists which servers may send mail for your domain, reducing spoofing."))
+        elif "+all" in tokens or "all" in tokens:
+            out.append(Finding("spf", "dns", "SPF allows anyone (+all)", "fail", 1, 7,
+                               f"SPF: {spf[0][:120]}",
+                               "+all authorises every server on the internet to send as you.",
+                               "End the record with -all (hard fail) or ~all (soft fail).",
+                               "v=spf1 include:_spf.your-provider.com -all"))
+        elif any(t.startswith("redirect=") for t in tokens):
+            out.append(Finding("spf", "dns", "SPF redirects to another domain", "warn", 4, 7,
+                               f"SPF: {spf[0][:120]}",
+                               "The effective policy lives in the redirect target, which this check does not follow.",
+                               "Confirm the redirect target ends with -all."))
+        else:
+            out.append(Finding("spf", "dns", "SPF present but no -all/~all", "warn", 4, 7,
+                               f"SPF: {spf[0][:120]}",
+                               "Without an all-mechanism, receivers cannot judge unauthorised senders.",
+                               "End the record with -all.",
+                               "v=spf1 include:_spf.your-provider.com -all"))
     else:
         out.append(Finding("spf", "dns", "SPF record missing", "fail", 0, 7,
                            "No v=spf1 TXT record found.",
@@ -224,13 +280,23 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
                            "Publish an SPF record naming your real mail provider.",
                            "v=spf1 include:_spf.your-provider.com -all"))
 
-    dmarc = [r for r in dmarc_records if r.lower().startswith("v=dmarc1")]
-    policy = ""
-    if dmarc:
+    dmarc = [r for r in dmarc_records
+             if r.strip().lower() == "v=dmarc1" or r.strip().lower().startswith("v=dmarc1;")
+             or r.strip().lower().startswith("v=dmarc1 ")]
+    tags: dict[str, str] = {}
+    if len(dmarc) == 1:
         for part in dmarc[0].split(";"):
-            if part.strip().lower().startswith("p="):
-                policy = part.strip().split("=", 1)[1].strip().lower()
-    if policy in ("quarantine", "reject"):
+            name, sep, value = part.strip().partition("=")
+            if sep:
+                tags.setdefault(name.strip().lower(), value.strip().lower())
+    policy = tags.get("p", "")
+    if len(dmarc) > 1:
+        out.append(Finding("dmarc", "dns", "Multiple DMARC records (invalid)", "fail", 1, 8,
+                           f"{len(dmarc)} _dmarc TXT records found; receivers ignore invalid sets.",
+                           "RFC 7489 allows exactly one DMARC record.",
+                           "Keep a single v=DMARC1 record.",
+                           "v=DMARC1; p=quarantine; rua=mailto:dmarc@yourdomain.com"))
+    elif policy in ("quarantine", "reject"):
         out.append(Finding("dmarc", "dns", f"DMARC enforced (p={policy})", "pass", 8, 8,
                            f"DMARC: {dmarc[0][:120]}",
                            "Receivers quarantine/reject mail that fails SPF/DKIM alignment."))
@@ -240,6 +306,12 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
                            "p=none only reports; spoofed mail is still delivered.",
                            "After checking reports, move to p=quarantine, then p=reject.",
                            "v=DMARC1; p=quarantine; rua=mailto:dmarc@yourdomain.com"))
+    elif dmarc:
+        out.append(Finding("dmarc", "dns", "DMARC record has no valid p= policy", "warn", 2, 8,
+                           f"DMARC: {dmarc[0][:120]}",
+                           "Without a valid p= tag, receivers apply no DMARC policy.",
+                           "Set p=none, p=quarantine or p=reject.",
+                           "v=DMARC1; p=quarantine; rua=mailto:dmarc@yourdomain.com"))
     else:
         out.append(Finding("dmarc", "dns", "DMARC record missing", "fail", 0, 8,
                            "No _dmarc TXT record found.",
@@ -247,10 +319,21 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
                            "Publish a DMARC record, starting at p=none to collect reports.",
                            "v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com"))
 
-    if caa_records:
+    caa_tags = set()
+    for record in caa_records:
+        parts = record.replace('"', " ").split()
+        if len(parts) >= 2:
+            caa_tags.add(parts[1].lower())
+    if caa_tags & {"issue", "issuewild"}:
         out.append(Finding("caa", "dns", "CAA record present", "pass", 5, 5,
                            f"CAA: {caa_records[0][:120]}",
                            "CAA limits which certificate authorities may issue certs for you."))
+    elif caa_records:
+        out.append(Finding("caa", "dns", "CAA present but does not restrict issuance", "warn", 2, 5,
+                           f"CAA: {caa_records[0][:120]}",
+                           "An iodef-only CAA record reports issuance but does not limit which CAs may issue.",
+                           "Add an issue record naming your certificate authority.",
+                           '0 issue "letsencrypt.org"'))
     else:
         out.append(Finding("caa", "dns", "CAA record missing", "warn", 0, 5,
                            "No CAA record found; any CA may issue certificates for this domain.",
@@ -262,12 +345,18 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
 
 # ---------------------------------------------------------------- TLS
 def hostname_matches(hostname: str, san_dns: list[str]) -> bool:
-    host = hostname.lower()
+    host = hostname.lower().rstrip(".")
     for pattern in san_dns:
-        p = pattern.lower()
-        if p == host or (p.startswith("*.") and fnmatch.fnmatch(host, p)
-                         and host.count(".") == p.count(".")):
+        p = pattern.lower().rstrip(".")
+        if p == host:
             return True
+        # Wildcard covers exactly one left-most label, and the remainder must
+        # be a real domain (*.example.com, never *.com or *.*.example.com).
+        if p.startswith("*.") and "*" not in p[2:] and p[2:].count(".") >= 1:
+            suffix = p[1:]  # ".example.com"
+            if host.endswith(suffix) and "." not in host[: -len(suffix)] \
+                    and host[: -len(suffix)]:
+                return True
     return False
 
 
@@ -328,7 +417,8 @@ def check_tls(*, https_ok: bool, http_redirects_to_https: bool,
     return out
 
 
-def check_exposure(*, security_txt: bool, server_banner: str = "") -> list[Finding]:
+def check_exposure(*, security_txt: bool, server_banner: str = "",
+                   observed: bool = True) -> list[Finding]:
     out = [Finding("security-txt", "exposure",
                    "security.txt present" if security_txt else "security.txt missing",
                    "pass" if security_txt else "warn", 3 if security_txt else 0, 3,
@@ -338,6 +428,13 @@ def check_exposure(*, security_txt: bool, server_banner: str = "") -> list[Findi
                    "" if security_txt else "Publish a security.txt with a contact address.",
                    "" if security_txt else "Contact: mailto:security@yourdomain.com\nExpires: 2027-01-01T00:00:00Z")]
     banner = (server_banner or "").strip()
+    if not observed:
+        out.append(Finding("server-banner", "exposure", "Server banner could not be checked",
+                           "warn", 0, 2,
+                           "The homepage fetch failed, so the Server banner is unknown.",
+                           "Unknown must not score as hidden.",
+                           "Make sure the homepage answers on HTTPS, then rescan."))
+        return out
     leaks_version = any(ch.isdigit() for ch in banner)
     out.append(Finding("server-banner", "exposure",
                        "Server banner hides version" if not leaks_version else "Server banner reveals version",

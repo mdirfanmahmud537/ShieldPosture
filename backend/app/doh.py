@@ -7,6 +7,7 @@ Every IP obtained here is still validated as public before any connection.
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 import urllib.request
 
@@ -18,17 +19,22 @@ def doh_query(name: str, rtype: str) -> list[str]:
     url = f"{DOH_URL}?{urllib.parse.urlencode({'name': name, 'type': rtype})}"
     req = urllib.request.Request(
         url, headers={"Accept": "application/dns-json",
-                      "User-Agent": "ShieldPosture/0.1"})
+                      "User-Agent": "ShieldPosture/0.1.1"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         data = json.loads(resp.read(256 * 1024).decode("utf-8", "replace"))
+    # Status 0 = NOERROR, 3 = NXDOMAIN (legitimately empty). Anything else
+    # (SERVFAIL etc.) is a lookup failure, not proof the record is absent.
+    if data.get("Status") not in (0, 3):
+        raise OSError(f"DNS-over-HTTPS status {data.get('Status')}")
     type_codes = {"A": 1, "AAAA": 28, "TXT": 16, "CAA": 257}
     out = []
-    for answer in data.get("Answer", []):
+    for answer in data.get("Answer") or []:
         if answer.get("type") != type_codes.get(rtype):
             continue
         value = answer.get("data", "")
         if rtype == "TXT":
             # DoH returns quoted, possibly chunked strings: "part1" "part2"
-            value = "".join(part for part in value.split('"') if part and part != " ")
+            chunks = re.findall(r'"([^"]*)"', value)
+            value = "".join(chunks) if chunks else value
         out.append(value.strip())
     return out

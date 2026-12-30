@@ -5,6 +5,7 @@ const btn = document.getElementById("scan-btn");
 const statusEl = document.getElementById("status");
 const resultEl = document.getElementById("result");
 let lastResult = null;
+let scanSeq = 0;  // only the latest scan may render
 
 const CATEGORY_LABELS = { tls: "HTTPS / TLS", headers: "Security headers",
   cookies: "Cookies", dns: "DNS / email", exposure: "Exposure" };
@@ -15,24 +16,42 @@ function esc(s) {
 }
 
 async function runScan(domain) {
+  const seq = ++scanSeq;
   btn.disabled = true;
+  document.querySelectorAll(".chip").forEach(c => (c.disabled = true));
   statusEl.textContent = "Scanning " + domain + " — public, read-only checks…";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
   try {
     const res = await fetch("/api/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domain }),
+      signal: controller.signal,
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Scan failed.");
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* non-JSON error page */ }
+    if (!res.ok || !data) {
+      throw new Error((data && data.error) ||
+        "Scan failed (server returned " + res.status + "). Try again.");
+    }
+    if (seq !== scanSeq) return;  // a newer scan superseded this one
     lastResult = data;
     render(data);
     statusEl.textContent = "";
   } catch (err) {
-    statusEl.textContent = err.message;
+    if (seq !== scanSeq) return;
+    statusEl.textContent = err.name === "AbortError"
+      ? "The scan timed out. Check the domain and try again."
+      : err.message;
     resultEl.classList.add("hidden");
   } finally {
-    btn.disabled = false;
+    clearTimeout(timer);
+    if (seq === scanSeq) {
+      btn.disabled = false;
+      document.querySelectorAll(".chip").forEach(c => (c.disabled = false));
+    }
   }
 }
 
@@ -40,17 +59,26 @@ function render(data) {
   document.getElementById("grade").textContent = data.grade;
   document.getElementById("score").textContent = data.score + " / 100";
   const arc = document.getElementById("dial-arc");
-  arc.style.strokeDashoffset = String(326.7 * (1 - data.score / 100));
-  arc.style.stroke = data.score >= 80 ? "#34d399" : data.score >= 50 ? "#fbbf24" : "#f87171";
+  const score = Math.min(100, Math.max(0, Number(data.score) || 0));
+  arc.style.strokeDashoffset = String(326.7 * (1 - score / 100));
+  arc.style.stroke = score >= 80 ? "#34d399" : score >= 50 ? "#fbbf24" : "#f87171";
   document.getElementById("result-domain").textContent = data.domain;
-  document.getElementById("result-note").textContent =
-    data.meta.note + " Scanned " + new Date(data.meta.scanned_at).toLocaleString() + ".";
+  let note = data.meta.note + " Scanned " +
+    new Date(data.meta.scanned_at).toLocaleString() + ".";
+  if (data.meta.final_url && !data.meta.final_url.includes("://" + data.domain)) {
+    note += " Homepage redirected to " + data.meta.final_url + ".";
+  }
+  if (data.meta.fetch_error) {
+    note += " Warning: the homepage could not be fetched (" +
+      data.meta.fetch_error + "), so header/cookie scores are incomplete.";
+  }
+  document.getElementById("result-note").textContent = note;
 
   document.getElementById("categories").innerHTML =
     Object.entries(data.categories).map(([key, c]) =>
       `<div class="cat"><div class="name">${esc(CATEGORY_LABELS[key] || key)}</div>
        <div class="val">${c.score} / ${c.max}</div>
-       <div class="bar"><i style="width:${c.percent}%"></i></div></div>`).join("");
+       <div class="bar"><i style="width:${Math.min(100, Math.max(0, Number(c.percent) || 0))}%"></i></div></div>`).join("");
 
   document.getElementById("findings").innerHTML = data.findings.map(f => `
     <article class="finding ${esc(f.status)}">
@@ -65,9 +93,14 @@ function render(data) {
       ${f.snippet ? `<div class="snippet"><button class="copy" type="button">Copy</button><code>${esc(f.snippet)}</code></div>` : ""}
     </article>`).join("");
 
-  document.querySelectorAll(".copy").forEach(b => b.addEventListener("click", () => {
-    navigator.clipboard.writeText(b.parentElement.querySelector("code").textContent);
-    b.textContent = "Copied";
+  document.querySelectorAll(".copy").forEach(b => b.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(
+        b.parentElement.querySelector("code").textContent);
+      b.textContent = "Copied";
+    } catch {
+      b.textContent = "Copy failed";
+    }
     setTimeout(() => (b.textContent = "Copy"), 1500);
   }));
 
@@ -94,5 +127,5 @@ document.getElementById("export").addEventListener("click", () => {
   a.href = URL.createObjectURL(blob);
   a.download = "shieldposture-" + lastResult.domain + ".json";
   a.click();
-  URL.revokeObjectURL(a.href);
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 });

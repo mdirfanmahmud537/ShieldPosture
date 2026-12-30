@@ -23,15 +23,23 @@ def normalize_domain(raw: str) -> str:
     if not raw or not isinstance(raw, str):
         raise ScanError("Enter a domain, e.g. example.com")
     value = raw.strip().lower()
-    if len(value) > 253:
-        raise ScanError("Domain is too long.")
+    # A pasted URL may be long (path/query); cap total input, then enforce the
+    # 253-char limit on the hostname itself below.
+    if len(value) > 2048:
+        raise ScanError("That input is too long.")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ScanError("That does not look like a valid domain.")
     if "://" in value:
         parsed = urlparse(value)
         if parsed.scheme not in ("http", "https"):
             raise ScanError("Only http/https sites can be scanned.")
         if parsed.username or parsed.password:
             raise ScanError("URLs with embedded credentials are not allowed.")
-        if parsed.port not in (None, 80, 443):
+        try:
+            port = parsed.port  # raises ValueError for :abc or :99999
+        except ValueError:
+            raise ScanError("Only standard ports 80 and 443 can be scanned.")
+        if port not in (None, 80, 443):
             raise ScanError("Only standard ports 80 and 443 can be scanned.")
         value = parsed.hostname or ""
     else:
@@ -43,7 +51,8 @@ def normalize_domain(raw: str) -> str:
             if port not in ("80", "443"):
                 raise ScanError("Only standard ports 80 and 443 can be scanned.")
             value = host
-    value = value.rstrip(".")
+    if value.endswith("."):
+        value = value[:-1]  # one FQDN root dot; "example.com.." stays invalid
     # Reject bare IP addresses: ShieldPosture scans named public sites only.
     try:
         ipaddress.ip_address(value)
@@ -55,12 +64,47 @@ def normalize_domain(raw: str) -> str:
         ascii_domain = value.encode("idna").decode("ascii")
     except (UnicodeError, ValueError):
         raise ScanError("That does not look like a valid domain.")
+    if len(ascii_domain) > 253:
+        raise ScanError("Domain is too long.")
     labels = ascii_domain.split(".")
     if len(labels) < 2 or any(not _LABEL.match(l) for l in labels):
         raise ScanError("That does not look like a valid domain.")
     if labels[-1].isdigit():
         raise ScanError("That does not look like a valid domain.")
     return ascii_domain
+
+
+def _embedded_ipv4(addr) -> ipaddress.IPv4Address | None:
+    """IPv4 embedded in transition/NAT64 IPv6 forms, if any.
+
+    ipaddress reports some of these as global even when the embedded IPv4 is
+    loopback/metadata (e.g. NAT64 64:ff9b::a9fe:a9fe embeds 169.254.169.254,
+    and ::127.0.0.1 embeds loopback), so they need an explicit check.
+    """
+    if not isinstance(addr, ipaddress.IPv6Address):
+        return None
+    if addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    if addr.sixtofour is not None:
+        return addr.sixtofour
+    if addr.teredo is not None:
+        return addr.teredo[1]
+    return None
+
+
+def _is_nat64_or_compatible(addr) -> bool:
+    """NAT64 (64:ff9b::/96, 64:ff9b:1::/48) and IPv4-compatible ::/96 forms.
+
+    Rejected outright: a NAT64 translator would connect us to the embedded
+    IPv4, which may be private/metadata even though the IPv6 looks global.
+    Real public sites do not publish these as their only AAAA answer.
+    """
+    if not isinstance(addr, ipaddress.IPv6Address):
+        return False
+    packed = addr.packed
+    return (packed[:12] == bytes.fromhex("0064ff9b0000000000000000")
+            or packed[:6] == bytes.fromhex("0064ff9b0001")
+            or packed[:12] == b"\x00" * 12)
 
 
 def is_public_ip(ip: str) -> bool:
@@ -70,7 +114,14 @@ def is_public_ip(ip: str) -> bool:
         return False
     # is_global is False for private, loopback, link-local (incl. the cloud
     # metadata address 169.254.169.254), multicast, reserved and CGNAT space.
-    return addr.is_global and not addr.is_multicast
+    if not (addr.is_global and not addr.is_multicast):
+        return False
+    if _is_nat64_or_compatible(addr):
+        return False
+    embedded = _embedded_ipv4(addr)
+    if embedded is not None:
+        return embedded.is_global and not embedded.is_multicast
+    return True
 
 
 def resolve_public_ips(hostname: str) -> list[str]:
