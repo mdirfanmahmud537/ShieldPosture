@@ -119,10 +119,26 @@ hostname matching, domain validation, and the SSRF IP guard.
 Python 3.12 · FastAPI · Pydantic · dnspython · stdlib `ssl`/`socket` ·
 vanilla HTML/CSS/JS frontend · pytest
 
+## Deployment (Render free tier)
+
+A [`render.yaml`](render.yaml) Blueprint is included: one free Python web
+service (Singapore region, root directory `backend`) where FastAPI serves
+both the API and the static frontend — no separate frontend host needed.
+Pushes to `main` auto-deploy, and `/health` is the health check.
+
+To deploy: in Render, **New → Blueprint**, connect this repository, and
+apply. No environment secrets are required.
+
+> **Honest free-tier note:** Render free web services sleep after about
+> 15 minutes without traffic, so the first visit after a quiet period can
+> take roughly 50 seconds while the service wakes up, and scans pause
+> while it is asleep. This is a demo-grade deployment, not 24/7 hosting.
+> No live demo URL is claimed here until a deployment is verified.
+
 ## Roadmap
 
-- [ ] Public deployment (Cloudflare Pages + Render free tier, with an honest
-      "backend waking up" state) and live demo link
+- [ ] Public deployment live demo link (Blueprint ready in `render.yaml`;
+      deploy + verify pending) with an honest "backend waking up" state
 - [ ] React + TypeScript + Tailwind frontend
 - [ ] Accounts, saved domains, grade history/trend, certificate-expiry alerts
 - [ ] Shareable report URLs, PDF export, README grade badge
