@@ -175,7 +175,7 @@ def test_api_invalid_port_is_400_not_500_and_health():
 
     from app.main import app
     client = TestClient(app, raise_server_exceptions=False)
-    assert client.get("/health").json()["version"] == "0.1.1"
+    assert client.get("/health").json()["version"] == "0.1.2"
     res = client.post("/api/scan", json={"domain": "https://example.com:99999"})
     assert res.status_code == 400
     res = client.post("/api/scan", json={"domain": "127.0.0.1"})

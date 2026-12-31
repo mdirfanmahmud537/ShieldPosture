@@ -15,6 +15,14 @@ function esc(s) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// Numbers and statuses are coerced/whitelisted before they reach innerHTML,
+// so no API field is ever interpolated raw (defence in depth: the report
+// contains strings from the scanned site).
+function num(v) { return Number(v) || 0; }
+function statusClass(s) {
+  return ["pass", "warn", "fail", "info"].includes(s) ? s : "info";
+}
+
 async function runScan(domain) {
   const seq = ++scanSeq;
   btn.disabled = true;
@@ -65,8 +73,14 @@ function render(data) {
   document.getElementById("result-domain").textContent = data.domain;
   let note = data.meta.note + " Scanned " +
     new Date(data.meta.scanned_at).toLocaleString() + ".";
-  if (data.meta.final_url && !data.meta.final_url.includes("://" + data.domain)) {
-    note += " Homepage redirected to " + data.meta.final_url + ".";
+  if (data.meta.final_url) {
+    // Compare hostnames exactly: a substring test would treat
+    // example.com.evil.com as "still example.com" and hide the redirect.
+    let finalHost = null;
+    try { finalHost = new URL(data.meta.final_url).hostname; } catch { /* keep null */ }
+    if (finalHost && finalHost !== data.domain) {
+      note += " Homepage redirected to " + data.meta.final_url + ".";
+    }
   }
   if (data.meta.fetch_error) {
     note += " Warning: the homepage could not be fetched (" +
@@ -77,15 +91,15 @@ function render(data) {
   document.getElementById("categories").innerHTML =
     Object.entries(data.categories).map(([key, c]) =>
       `<div class="cat"><div class="name">${esc(CATEGORY_LABELS[key] || key)}</div>
-       <div class="val">${c.score} / ${c.max}</div>
-       <div class="bar"><i style="width:${Math.min(100, Math.max(0, Number(c.percent) || 0))}%"></i></div></div>`).join("");
+       <div class="val">${num(c.score)} / ${num(c.max)}</div>
+       <div class="bar"><i style="width:${Math.min(100, Math.max(0, num(c.percent)))}%"></i></div></div>`).join("");
 
   document.getElementById("findings").innerHTML = data.findings.map(f => `
-    <article class="finding ${esc(f.status)}">
+    <article class="finding ${statusClass(f.status)}">
       <div class="finding-head">
         <h3>${esc(f.title)}</h3>
-        <span><span class="badge ${esc(f.status)}">${esc(f.status)}</span>
-        <span class="pts">${f.points} / ${f.max_points} pts</span></span>
+        <span><span class="badge ${statusClass(f.status)}">${esc(f.status)}</span>
+        <span class="pts">${num(f.points)} / ${num(f.max_points)} pts</span></span>
       </div>
       <p><strong>Observed:</strong> ${esc(f.what)}</p>
       <p><strong>Why it matters:</strong> ${esc(f.why)}</p>

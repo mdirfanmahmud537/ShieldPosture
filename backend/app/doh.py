@@ -19,7 +19,7 @@ def doh_query(name: str, rtype: str) -> list[str]:
     url = f"{DOH_URL}?{urllib.parse.urlencode({'name': name, 'type': rtype})}"
     req = urllib.request.Request(
         url, headers={"Accept": "application/dns-json",
-                      "User-Agent": "ShieldPosture/0.1.1"})
+                      "User-Agent": "ShieldPosture/0.1.2"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         data = json.loads(resp.read(256 * 1024).decode("utf-8", "replace"))
     # Status 0 = NOERROR, 3 = NXDOMAIN (legitimately empty). Anything else

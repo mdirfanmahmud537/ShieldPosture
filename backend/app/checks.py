@@ -7,6 +7,7 @@ Grades: A >= 90, B >= 80, C >= 65, D >= 50, E >= 35, F < 35.
 """
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 
 CATEGORY_WEIGHTS = {"tls": 30, "headers": 35, "cookies": 10, "dns": 20, "exposure": 5}
@@ -82,7 +83,7 @@ def check_headers(headers: dict) -> list[Finding]:
         out.append(Finding("hsts", "headers", "HSTS enabled", "pass", 8, 8,
                            f"Strict-Transport-Security is set (max-age={max_age}).",
                            "Browsers will refuse plain HTTP for this site, blocking downgrade attacks."))
-    elif hsts and max_age:
+    elif hsts and max_age is not None and max_age > 0:
         out.append(Finding("hsts", "headers", "HSTS max-age too short", "warn", 4, 8,
                            f"HSTS is set but max-age={max_age} is under 180 days.",
                            "Short HSTS windows leave gaps where a downgrade attack can work.",
@@ -100,15 +101,19 @@ def check_headers(headers: dict) -> list[Finding]:
     # Effective script policy: script-src, else default-src. unsafe-inline in
     # style-src alone does not weaken script execution and must not be flagged.
     script_src = directives.get("script-src", directives.get("default-src"))
+    # A bare scheme source (https:, data:, blob:) is a wildcard in effect:
+    # scripts may load from any origin with that scheme.
+    unsafe_script = {"'unsafe-inline'", "'unsafe-eval'", "*",
+                     "https:", "http:", "data:", "blob:"}
     if csp and script_src is not None and not (
-            {"'unsafe-inline'", "'unsafe-eval'", "*"} & set(script_src)):
+            unsafe_script & set(script_src)):
         out.append(Finding("csp", "headers", "Content-Security-Policy present", "pass", 10, 10,
                            "A CSP header restricts scripts without unsafe-inline/unsafe-eval.",
                            "CSP limits where scripts can load from, blunting XSS impact."))
     elif csp and script_src is not None:
         out.append(Finding("csp", "headers", "CSP allows unsafe script execution", "warn", 5, 10,
-                           "The script policy includes 'unsafe-inline', 'unsafe-eval' or *.",
-                           "Those allowances let injected inline scripts run, weakening XSS defence.",
+                           "The script policy includes 'unsafe-inline', 'unsafe-eval', * or a bare scheme source (https:/data:/blob:).",
+                           "Those allowances let injected or arbitrary-origin scripts run, weakening XSS defence.",
                            "Move inline scripts to files and drop the unsafe allowances.",
                            "Content-Security-Policy: default-src 'self'; script-src 'self'"))
     elif csp:
@@ -166,12 +171,18 @@ def check_headers(headers: dict) -> list[Finding]:
                        "" if ref_ok else "Referrer-Policy: strict-origin-when-cross-origin"))
 
     perm = _h(h, "permissions-policy")
-    perm_ok = bool(perm) and ("=()" in perm.replace(" ", "") or "=(self)" in perm.replace(" ", ""))
+    perm_compact = perm.replace(" ", "")
+    # Any feature granted to * (all origins) makes the policy weak, even if
+    # another feature is restricted: "camera=*, microphone=()" is not a pass.
+    perm_wildcard = "=*" in perm_compact or "(*" in perm_compact
+    perm_ok = bool(perm) and not perm_wildcard and (
+        "=()" in perm_compact or "=(self)" in perm_compact)
     out.append(Finding("permissions", "headers",
                        "Permissions-Policy set" if perm_ok else "Permissions-Policy missing/weak",
                        "pass" if perm_ok else "warn", 3 if perm_ok else 0, 3,
                        "Browser features (camera, mic, geolocation) are restricted." if perm_ok
-                       else "No Permissions-Policy header.",
+                       else ("Permissions-Policy grants a feature to all origins (*)."
+                             if perm_wildcard else "No Permissions-Policy header."),
                        "Restricting powerful browser features limits damage from injected content.",
                        "" if perm_ok else "Disable features you do not use.",
                        "" if perm_ok else "Permissions-Policy: camera=(), microphone=(), geolocation=()"))
@@ -252,7 +263,27 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
                            "v=spf1 include:_spf.your-provider.com -all"))
     elif spf:
         tokens = spf[0].lower().split()
-        if "-all" in tokens or "~all" in tokens:
+
+        def _authorizes_everyone(token: str) -> bool:
+            # ip4:0.0.0.0/0, ip6::/0 and a/0-style mechanisms authorise
+            # every sender exactly like +all, whatever -all follows them.
+            mech = token.lstrip("+-~?")
+            if mech.startswith(("ip4:", "ip6:")):
+                try:
+                    return ipaddress.ip_network(
+                        mech[4:], strict=False).prefixlen == 0
+                except ValueError:
+                    return False
+            return mech.split("/")[0] in ("a", "mx", "ptr") \
+                and (mech.endswith("/0") or "//0" in mech)
+
+        if any(_authorizes_everyone(t) for t in tokens):
+            out.append(Finding("spf", "dns", "SPF authorises every sender", "fail", 1, 7,
+                               f"SPF: {spf[0][:120]}",
+                               "A /0 mechanism (e.g. ip4:0.0.0.0/0) authorises every server on the internet to send as you, like +all.",
+                               "List only your real senders and end with -all.",
+                               "v=spf1 include:_spf.your-provider.com -all"))
+        elif "-all" in tokens or "~all" in tokens:
             out.append(Finding("spf", "dns", "SPF record present", "pass", 7, 7,
                                f"SPF: {spf[0][:120]}",
                                "SPF lists which servers may send mail for your domain, reducing spoofing."))
@@ -297,9 +328,43 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
                            "Keep a single v=DMARC1 record.",
                            "v=DMARC1; p=quarantine; rua=mailto:dmarc@yourdomain.com"))
     elif policy in ("quarantine", "reject"):
-        out.append(Finding("dmarc", "dns", f"DMARC enforced (p={policy})", "pass", 8, 8,
-                           f"DMARC: {dmarc[0][:120]}",
-                           "Receivers quarantine/reject mail that fails SPF/DKIM alignment."))
+        # pct=0 applies the policy to no mail at all; pct<100 and sp=none
+        # leave part of the domain unenforced. None of those is a full pass.
+        pct_raw = tags.get("pct")
+        try:
+            pct = int(pct_raw) if pct_raw is not None else 100
+            if not 0 <= pct <= 100:
+                raise ValueError
+        except ValueError:
+            pct = None
+        if pct is None:
+            out.append(Finding("dmarc", "dns", "DMARC pct= value is invalid", "warn", 2, 8,
+                               f"DMARC: {dmarc[0][:120]}",
+                               "An invalid pct= tag can make receivers ignore the record.",
+                               "Set pct to a number from 0 to 100 (100 for full enforcement).",
+                               "v=DMARC1; p=quarantine; rua=mailto:dmarc@yourdomain.com"))
+        elif pct == 0:
+            out.append(Finding("dmarc", "dns", f"DMARC p={policy} but pct=0 (not applied)", "warn", 4, 8,
+                               f"DMARC: {dmarc[0][:120]}",
+                               "pct=0 tells receivers to apply the policy to 0% of mail, so spoofed mail is still delivered.",
+                               "Raise pct to 100 once reports look clean.",
+                               "v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@yourdomain.com"))
+        elif pct < 100:
+            out.append(Finding("dmarc", "dns", f"DMARC partially applied (p={policy}, pct={pct})", "warn", 6, 8,
+                               f"DMARC: {dmarc[0][:120]}",
+                               f"Only {pct}% of failing mail gets the p={policy} treatment.",
+                               "Raise pct to 100 once reports look clean.",
+                               "v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@yourdomain.com"))
+        elif tags.get("sp") == "none":
+            out.append(Finding("dmarc", "dns", f"DMARC enforced (p={policy}) but subdomains unprotected (sp=none)", "warn", 6, 8,
+                               f"DMARC: {dmarc[0][:120]}",
+                               "sp=none leaves subdomain spoofing unenforced even though the main domain is protected.",
+                               "Set sp=quarantine or sp=reject, or remove sp to inherit p=.",
+                               "v=DMARC1; p=quarantine; sp=quarantine; rua=mailto:dmarc@yourdomain.com"))
+        else:
+            out.append(Finding("dmarc", "dns", f"DMARC enforced (p={policy})", "pass", 8, 8,
+                               f"DMARC: {dmarc[0][:120]}",
+                               "Receivers quarantine/reject mail that fails SPF/DKIM alignment."))
     elif policy == "none":
         out.append(Finding("dmarc", "dns", "DMARC monitor-only (p=none)", "warn", 4, 8,
                            f"DMARC: {dmarc[0][:120]}",
@@ -324,10 +389,16 @@ def check_dns(txt_records: list[str], dmarc_records: list[str],
         parts = record.replace('"', " ").split()
         if len(parts) >= 2:
             caa_tags.add(parts[1].lower())
-    if caa_tags & {"issue", "issuewild"}:
+    if "issue" in caa_tags:
         out.append(Finding("caa", "dns", "CAA record present", "pass", 5, 5,
                            f"CAA: {caa_records[0][:120]}",
                            "CAA limits which certificate authorities may issue certs for you."))
+    elif "issuewild" in caa_tags:
+        out.append(Finding("caa", "dns", "CAA restricts wildcards only (issuewild)", "warn", 3, 5,
+                           f"CAA: {caa_records[0][:120]}",
+                           "issuewild limits wildcard certificates, but any CA may still issue for the domain itself.",
+                           "Add an issue record naming your certificate authority.",
+                           '0 issue "letsencrypt.org"'))
     elif caa_records:
         out.append(Finding("caa", "dns", "CAA present but does not restrict issuance", "warn", 2, 5,
                            f"CAA: {caa_records[0][:120]}",

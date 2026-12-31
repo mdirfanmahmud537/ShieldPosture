@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.1.2 — 2026-12-31 (security bug audit)
+
+- **SSRF:** special-purpose ranges that `ipaddress` reports as global are
+  now rejected as scan targets — deprecated site-local (`fec0::/10`),
+  ORCHIDv2/DET identifier space (`2001:20::/28`, `2001:30::/28`), SRv6
+  SIDs (`5f00::/16`), documentation space (`3fff::/20`), the deprecated
+  6to4 relay prefix, and ISATAP addresses (which embed an IPv4, possibly
+  loopback/metadata, in the interface identifier). Bracketed hosts in
+  pasted URLs are rejected. Each hop tries at most 4 validated IPs, so a
+  hostname with dozens of dead answers cannot stall a scan.
+- **Scanner DoS bounds:** one response has a 20 s total read deadline
+  (trickling servers cannot hold a scan thread), at most 10 interim 1xx
+  responses, a 64 KB header cap, and chunked bodies are never buffered
+  past the 256 KB cap whatever chunk size is claimed. DNS lookups run in
+  parallel.
+- **API hardening:** interactive docs/OpenAPI are disabled (`/docs`,
+  `/redoc`, `/openapi.json` return 404); request bodies over 8 KB are
+  rejected with 413 while streaming (chunked included); at most 8 scans
+  run concurrently (extra requests get 503 + `Retry-After`); scan
+  responses are `Cache-Control: no-store`; the app also sends
+  Cross-Origin-Opener/Resource-Policy on itself.
+- **Rate limiting on Render:** the socket peer there is Render's proxy, so
+  every visitor shared one rate-limit bucket. With
+  `TRUST_CLOUDFLARE_IP=1` (set in `render.yaml`; Render's edge is
+  Cloudflare) the limiter keys on `CF-Connecting-IP`, which Cloudflare
+  sets itself. `X-Forwarded-For` is never read — its left side is
+  client-forgeable. The rate-limit table is also hard-capped.
+- **Scoring false passes fixed:** HSTS `max-age=-1` earns nothing; a CSP
+  script policy of `https:`/`data:`/`blob:` (bare scheme = any origin) is
+  weak, not a pass; `Permissions-Policy: camera=*, microphone=()` is weak;
+  SPF `/0` mechanisms (`ip4:0.0.0.0/0`, `ip6:::/0`, `a/0`) fail like
+  `+all`; DMARC `pct=0`/`pct<100`/`sp=none` are partial, not enforced;
+  CAA `issuewild`-only is partial; `security.txt` needs a non-empty
+  `Contact:` and must not be past its `Expires:` date.
+- **Frontend:** no API field is interpolated into `innerHTML` raw —
+  numbers are coerced and finding statuses whitelisted (defence in depth;
+  report strings come from the scanned site). The "homepage redirected"
+  note compares hostnames exactly, so `example.com.evil.com` can no
+  longer masquerade as `example.com`. Favicon added (no more 404).
+- **Docs:** README now links the live demo (deployed 2026-12-30) instead
+  of claiming none exists. Tests: 81 → 121. Dependencies audited with
+  pip-audit: no known vulnerabilities in runtime or dev requirements as
+  resolved on 2026-12-31.
+
 ## 0.1.1 — 2026-12-30 (deep bug audit)
 
 - **SSRF:** NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) and IPv4-compatible

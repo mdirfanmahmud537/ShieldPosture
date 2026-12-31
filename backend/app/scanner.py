@@ -11,6 +11,7 @@ import base64
 import os
 import socket
 import ssl
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote, unquote, urljoin, urlparse
 
@@ -18,9 +19,12 @@ from . import checks
 from .validation import ScanError, normalize_domain, resolve_public_ips
 
 TIMEOUT = 6.0
+READ_DEADLINE = 20.0  # total seconds for one response, however slowly it trickles
 MAX_BODY = 256 * 1024
+MAX_HEADERS = 64 * 1024
+MAX_INTERIM = 10  # 1xx responses tolerated before the real one
 MAX_REDIRECTS = 5
-USER_AGENT = "ShieldPosture/0.1.1 (+defensive configuration audit; public checks only)"
+USER_AGENT = "ShieldPosture/0.1.2 (+defensive configuration audit; public checks only)"
 
 
 def _read_response(sock: socket.socket,
@@ -32,17 +36,30 @@ def _read_response(sock: socket.socket,
     combined (browsers enforce every CSP/HSTS header, not just the last).
     """
     buf = b""
+    deadline = time.monotonic() + READ_DEADLINE
 
     def fill() -> bool:
+        # A per-recv timeout alone lets a server trickle one byte at a time
+        # and hold the scan thread forever; enforce a total deadline too.
         nonlocal buf
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("Response read deadline exceeded.")
+        try:
+            sock.settimeout(min(TIMEOUT, remaining))
+        except (AttributeError, OSError):
+            pass  # test doubles may not implement settimeout
         chunk = sock.recv(8192)
         if not chunk:
             return False
         buf += chunk
         return True
 
+    interim = 0
     while True:  # skip interim 1xx (100 Continue, 103 Early Hints, ...)
-        while b"\r\n\r\n" not in buf and len(buf) < 64 * 1024:
+        while b"\r\n\r\n" not in buf:
+            if len(buf) > MAX_HEADERS:
+                raise OSError("Response headers too large.")
             if not fill():
                 break
         head, sep, buf = buf.partition(b"\r\n\r\n")
@@ -54,6 +71,9 @@ def _read_response(sock: socket.socket,
             except (IndexError, ValueError):
                 status = 0
         if sep and 100 <= status < 200 and status != 101:
+            interim += 1
+            if interim > MAX_INTERIM:
+                raise OSError("Too many interim (1xx) responses.")
             continue
         break
 
@@ -74,11 +94,23 @@ def _read_response(sock: socket.socket,
     if headers_only or status in (204, 304):
         return status, headers, set_cookies, b""
 
+    def recv_body(n: int) -> bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("Response read deadline exceeded.")
+        try:
+            sock.settimeout(min(TIMEOUT, remaining))
+        except (AttributeError, OSError):
+            pass
+        return sock.recv(n)
+
     body = b""
     try:
         if "chunked" in headers.get("transfer-encoding", "").lower():
             while len(body) < MAX_BODY:
                 while b"\r\n" not in buf:
+                    if len(buf) > MAX_HEADERS:
+                        raise OSError("Chunk size line too large.")
                     if not fill():
                         return status, headers, set_cookies, body[:MAX_BODY]
                 size_line, _, buf = buf.partition(b"\r\n")
@@ -88,23 +120,34 @@ def _read_response(sock: socket.socket,
                     break
                 if size == 0:
                     break
-                while len(buf) < size + 2:
+                # Never buffer a whole claimed chunk: a hostile size (e.g.
+                # 0x7fffffff) must not grow memory past the body cap. We
+                # only need MAX_BODY bytes; the connection closes anyway.
+                want = min(size, MAX_BODY - len(body))
+                while len(buf) < want:
                     if not fill():
                         break
-                body += buf[:size]
-                buf = buf[size + 2:]
+                body += buf[:want]
+                if want < size:
+                    break  # body cap reached mid-chunk
+                buf = buf[size:]
+                # Consume the chunk's trailing CRLF.
+                while len(buf) < 2:
+                    if not fill():
+                        break
+                buf = buf[2:]
         elif headers.get("content-length", "").isdigit():
             remaining = min(int(headers["content-length"]), MAX_BODY)
             body = buf[:remaining]
             while len(body) < remaining:
-                chunk = sock.recv(min(8192, remaining - len(body)))
+                chunk = recv_body(min(8192, remaining - len(body)))
                 if not chunk:
                     break
                 body += chunk
-        else:  # no length: read to close (capped), timeout ends it
-            body = buf
+        else:  # no length: read to close (capped), deadline ends it
+            body = buf[:MAX_BODY]
             while len(body) < MAX_BODY:
-                chunk = sock.recv(8192)
+                chunk = recv_body(8192)
                 if not chunk:
                     break
                 body += chunk
@@ -130,7 +173,13 @@ def _connect(ip: str, port: int) -> socket.socket:
                          + base64.b64encode(creds.encode()).decode())
         sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
         response = b""
+        proxy_deadline = time.monotonic() + TIMEOUT
         while b"\r\n\r\n" not in response and len(response) < 16384:
+            remaining = proxy_deadline - time.monotonic()
+            if remaining <= 0:
+                sock.close()
+                raise OSError("Proxy CONNECT timed out.")
+            sock.settimeout(remaining)
             chunk = sock.recv(4096)
             if not chunk:
                 break
@@ -316,7 +365,40 @@ def dns_records(host: str) -> tuple[list[str], list[str], list[str], str]:
         except Exception:
             return []
 
-    return query(host, "TXT"), query(f"_dmarc.{host}", "TXT"), query(host, "CAA"), ""
+    # The three lookups are independent; run them together so a slow DNS
+    # path costs one timeout, not three in sequence.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        txt, dmarc, caa = pool.map(
+            lambda args: query(*args),
+            [(host, "TXT"), (f"_dmarc.{host}", "TXT"), (host, "CAA")])
+    return txt, dmarc, caa, ""
+
+
+def security_txt_ok(body: bytes, content_type: str = "") -> bool:
+    """A real security.txt (RFC 9116): not an HTML soft-404, a Contact with
+    an actual value, and not past its Expires date when one is given."""
+    if "text/html" in (content_type or "").lower():
+        return False
+    contact = False
+    for line in body.decode("utf-8", "replace").splitlines():
+        name, sep, value = line.partition(":")
+        if not sep:
+            continue
+        name, value = name.strip().lower(), value.strip()
+        if name == "contact" and value:
+            contact = True
+        elif name == "expires" and value:
+            try:
+                expiry = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return False
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= datetime.now(timezone.utc):
+                return False  # expired: researchers are told it is stale
+    return contact
 
 
 def scan(raw_domain: str) -> dict:
@@ -362,11 +444,8 @@ def scan(raw_domain: str) -> dict:
             res = fetch("https", domain, "/.well-known/security.txt")
             if res["status"] != 200:
                 return False
-            ctype = res["headers"].get("content-type", "").lower()
-            if "text/html" in ctype:  # soft-404 / redirect to homepage
-                return False
-            return any(line.strip().lower().startswith("contact:")
-                       for line in res["body"].decode("utf-8", "replace").splitlines())
+            return security_txt_ok(res["body"],
+                                   res["headers"].get("content-type", ""))
         except (ScanError, socket.timeout, ssl.SSLError, OSError):
             return False
 

@@ -16,3 +16,8 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.7"
+      # Render's edge is Cloudflare, so CF-Connecting-IP is the real
+      # client IP for rate limiting (the socket peer is Render's proxy,
+      # and X-Forwarded-For is client-forgeable). See backend/app/main.py.
+      - key: TRUST_CLOUDFLARE_IP
+        value: "1"

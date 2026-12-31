@@ -35,6 +35,9 @@ def normalize_domain(raw: str) -> str:
             raise ScanError("Only http/https sites can be scanned.")
         if parsed.username or parsed.password:
             raise ScanError("URLs with embedded credentials are not allowed.")
+        if parsed.netloc.rsplit("@", 1)[-1].startswith("["):
+            # Bracketed host = IP literal / IPvFuture, never a domain name.
+            raise ScanError("Enter a domain name, not an IP address.")
         try:
             port = parsed.port  # raises ValueError for :abc or :99999
         except ValueError:
@@ -107,6 +110,21 @@ def _is_nat64_or_compatible(addr) -> bool:
             or packed[:12] == b"\x00" * 12)
 
 
+# Special-purpose ranges ipaddress (depending on Python version) still
+# reports as global, but which must never be scan targets: deprecated
+# site-local, ORCHIDv2/DET identifiers, SRv6 SIDs, documentation space and
+# the deprecated 6to4 relay anycast prefix. No real public site hosts on
+# these; a hostname answering with one is treated as non-public.
+_DENY_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
+    "fec0::/10",        # deprecated IPv6 site-local
+    "2001:20::/28",     # ORCHIDv2 identifiers
+    "2001:30::/28",     # Drone Remote ID / DET identifiers
+    "5f00::/16",        # SRv6 segment IDs
+    "3fff::/20",        # documentation
+    "192.88.99.0/24",   # deprecated 6to4 relay anycast
+))
+
+
 def is_public_ip(ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip)
@@ -116,12 +134,39 @@ def is_public_ip(ip: str) -> bool:
     # metadata address 169.254.169.254), multicast, reserved and CGNAT space.
     if not (addr.is_global and not addr.is_multicast):
         return False
+    if any(addr.version == net.version and addr in net
+           for net in _DENY_NETWORKS):
+        return False
     if _is_nat64_or_compatible(addr):
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) \
+            and addr.packed[8:12] == b"\x00\x00\x5e\xfe":
+        # ISATAP interface identifier embeds an IPv4 (possibly loopback or
+        # metadata) that is_global does not see. Reject the form outright,
+        # like NAT64: real public sites do not publish ISATAP AAAA records.
         return False
     embedded = _embedded_ipv4(addr)
     if embedded is not None:
         return embedded.is_global and not embedded.is_multicast
     return True
+
+
+MAX_IPS = 4  # cap connection attempts per hop (see resolve_public_ips)
+
+
+def _cap_ips(ips: list[str]) -> list[str]:
+    """Bound how many validated IPs one hop may try, interleaving IPv4/IPv6
+    so a long answer list cannot make a scan try dozens of dead addresses
+    (each costing a connect timeout) or crowd out one address family."""
+    v4 = [ip for ip in ips if ":" not in ip]
+    v6 = [ip for ip in ips if ":" in ip]
+    out: list[str] = []
+    while (v4 or v6) and len(out) < MAX_IPS:
+        if v4:
+            out.append(v4.pop(0))
+        if v6 and len(out) < MAX_IPS:
+            out.append(v6.pop(0))
+    return out
 
 
 def resolve_public_ips(hostname: str) -> list[str]:
@@ -139,7 +184,7 @@ def resolve_public_ips(hostname: str) -> list[str]:
     except socket.gaierror:
         ips = []
     if ips and all(is_public_ip(ip) for ip in ips):
-        return ips
+        return _cap_ips(ips)
     # Fallback: DNS-over-HTTPS.
     try:
         from .doh import doh_query
@@ -149,7 +194,7 @@ def resolve_public_ips(hostname: str) -> list[str]:
         doh_ips = []
     doh_ips = sorted(set(doh_ips))
     if doh_ips and all(is_public_ip(ip) for ip in doh_ips):
-        return doh_ips
+        return _cap_ips(doh_ips)
     if not ips and not doh_ips:
         raise ScanError(f"Could not resolve {hostname}. Check the spelling.")
     raise ScanError(

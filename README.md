@@ -2,6 +2,9 @@
 
 **Know your site's security grade.**
 
+**Live demo:** https://shieldposture.onrender.com (free Render tier — the
+first visit after a quiet period can take roughly 50 seconds to wake up).
+
 ShieldPosture is a defensive (blue-team) website security posture scanner.
 Enter a domain you own or are authorised to test and it runs read-only,
 public checks — the same information any browser already receives — then
@@ -81,14 +84,19 @@ built in, not bolted on:
   Outbound connections honour `HTTPS_PROXY` CONNECT tunnels — still to the
   validated IP, never to an unvalidated name.
 - **Abuse limits:** per-IP rate limiting (default 10 scans/minute, cache
-  hits excluded), strict connect/read timeouts, 256 KB response cap, max 5
-  redirects per fetch. One scan is a handful of requests: an HTTP redirect
-  probe, TLS handshakes, the homepage, `security.txt`, and SPF/DMARC/CAA
-  lookups. No crawling.
+  hits excluded; on Render it keys on Cloudflare's `CF-Connecting-IP`,
+  never the forgeable `X-Forwarded-For`), at most 8 concurrent scans,
+  8 KB request-body cap, strict connect/read timeouts plus a 20 s total
+  read deadline per response, 256 KB response cap, max 5 redirects and
+  at most 4 validated IPs tried per hop. One scan is a handful of
+  requests: an HTTP redirect probe, TLS handshakes, the homepage,
+  `security.txt`, and SPF/DMARC/CAA lookups. No crawling.
 - **No credential handling:** the tool never asks for or stores passwords or
   tokens; cookie *names and flags only* are read, values discarded.
 - **Own hardening:** the app serves HSTS, CSP, `nosniff`,
-  `X-Frame-Options: DENY`, Referrer-Policy and Permissions-Policy on itself. No secrets in the repo;
+  `X-Frame-Options: DENY`, Referrer-Policy, Permissions-Policy and
+  Cross-Origin-Opener/Resource-Policy on itself, and its interactive API
+  docs (`/docs`, `/openapi.json`) are disabled. No secrets in the repo;
   configuration is via environment variables (see `.env.example`).
 
 ## Run locally
@@ -110,9 +118,10 @@ pip install -r requirements-dev.txt
 python -m pytest tests -q
 ```
 
-81 tests cover the scoring engine and grade bands, header/cookie parsing
+121 tests cover the scoring engine and grade bands, header/cookie parsing
 (including that cookie values are discarded), SPF/DMARC/CAA rules, TLS and
-hostname matching, domain validation, and the SSRF IP guard.
+hostname matching, domain validation, the SSRF IP guard, scanner DoS
+bounds, and API hardening (body/concurrency caps, rate-limit identity).
 
 ## Tech stack
 
@@ -127,23 +136,26 @@ both the API and the static frontend — no separate frontend host needed.
 Pushes to `main` auto-deploy, and `/health` is the health check.
 
 To deploy: in Render, **New → Blueprint**, connect this repository, and
-apply. No environment secrets are required.
+apply. No environment secrets are required. The Blueprint sets
+`TRUST_CLOUDFLARE_IP=1` so rate limiting sees the real client IP behind
+Render's Cloudflare edge.
 
 > **Honest free-tier note:** Render free web services sleep after about
 > 15 minutes without traffic, so the first visit after a quiet period can
 > take roughly 50 seconds while the service wakes up, and scans pause
 > while it is asleep. This is a demo-grade deployment, not 24/7 hosting.
-> No live demo URL is claimed here until a deployment is verified.
+> Live demo: https://shieldposture.onrender.com
 
 ## Roadmap
 
-- [ ] Public deployment live demo link (Blueprint ready in `render.yaml`;
-      deploy + verify pending) with an honest "backend waking up" state
+- [x] Public deployment live demo (https://shieldposture.onrender.com,
+      free Render tier) — an honest "backend waking up" state in the UI
+      is still TODO
 - [ ] React + TypeScript + Tailwind frontend
 - [ ] Accounts, saved domains, grade history/trend, certificate-expiry alerts
 - [ ] Shareable report URLs, PDF export, README grade badge
 - [ ] Phishing-URL link-check tab (heuristic, honestly labelled)
-- [ ] Screenshot in this README (pending first deploy / visual check)
+- [ ] Screenshot in this README (pending visual check)
 
 ## What this tool does not do
 
