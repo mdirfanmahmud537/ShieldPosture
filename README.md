@@ -24,14 +24,14 @@ copy-paste fix for every finding.
 | Security headers | 35 | HSTS (incl. max-age) · Content-Security-Policy (incl. `unsafe-inline`/`unsafe-eval`) · `X-Content-Type-Options: nosniff` · clickjacking protection (`X-Frame-Options` / CSP `frame-ancestors`) · Referrer-Policy · Permissions-Policy |
 | Cookies | 10 | `Secure`, `HttpOnly`, `SameSite` flags on cookies the homepage sets (values are discarded immediately, never stored or logged) |
 | DNS / email | 20 | SPF (incl. dangerous `+all`) · DMARC policy strength (`none`/`quarantine`/`reject`) · CAA |
-| Exposure | 5 | `/.well-known/security.txt` presence · Server banner version disclosure |
+| Exposure | 5 | `/.well-known/security.txt` presence (real `Contact:` URI, not expired) · Server/`X-Powered-By` banner version disclosure |
 
 **Scoring:** transparent weighted rules totalling 100.
 A ≥ 90 · B ≥ 80 · C ≥ 65 · D ≥ 50 · E ≥ 35 · F < 35.
 Every finding shows *what was observed → why it matters → how to fix it*,
 with a snippet you can paste into your server/CDN config. Reports export as JSON.
 
-## Sample scans (real, 2026-12-30)
+## Sample scans (real, re-scanned 2026-12-31 with v0.1.3)
 
 The author's own sites, scanned with this build — full JSON in
 [`docs/sample-scans/`](docs/sample-scans/):
@@ -90,7 +90,10 @@ built in, not bolted on:
   read deadline per response, 256 KB response cap, max 5 redirects and
   at most 4 validated IPs tried per hop. One scan is a handful of
   requests: an HTTP redirect probe, TLS handshakes, the homepage,
-  `security.txt`, and SPF/DMARC/CAA lookups. No crawling.
+  `security.txt` (well-known, then legacy `/security.txt`), and
+  SPF/DMARC/CAA lookups (CAA climbs to the parent domain, as CAs do).
+  No crawling. Redirect chains in reports never include query strings,
+  which can carry signed tokens.
 - **No credential handling:** the tool never asks for or stores passwords or
   tokens; cookie *names and flags only* are read, values discarded.
 - **Own hardening:** the app serves HSTS, CSP, `nosniff`,
@@ -118,7 +121,7 @@ pip install -r requirements-dev.txt
 python -m pytest tests -q
 ```
 
-121 tests cover the scoring engine and grade bands, header/cookie parsing
+132 tests cover the scoring engine and grade bands, header/cookie parsing
 (including that cookie values are discarded), SPF/DMARC/CAA rules, TLS and
 hostname matching, domain validation, the SSRF IP guard, scanner DoS
 bounds, and API hardening (body/concurrency caps, rate-limit identity).
@@ -149,8 +152,8 @@ Render's Cloudflare edge.
 ## Roadmap
 
 - [x] Public deployment live demo (https://shieldposture.onrender.com,
-      free Render tier) — an honest "backend waking up" state in the UI
-      is still TODO
+      free Render tier), with an honest "server may be waking up" state
+      in the UI and a Re-scan button that bypasses the 1-hour cache
 - [ ] React + TypeScript + Tailwind frontend
 - [ ] Accounts, saved domains, grade history/trend, certificate-expiry alerts
 - [ ] Shareable report URLs, PDF export, README grade badge

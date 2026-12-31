@@ -230,7 +230,7 @@ def test_own_security_headers(client):
     assert headers["cross-origin-opener-policy"] == "same-origin"
     assert headers["cross-origin-resource-policy"] == "same-origin"
     assert "frame-ancestors 'none'" in headers["content-security-policy"]
-    assert c.get("/health").json()["version"] == "0.1.2"
+    assert c.get("/health").json()["version"] == "0.1.3"
 
 
 def test_oversized_body_rejected_413(client):
@@ -310,3 +310,106 @@ def test_frontend_never_interpolates_api_fields_raw():
     # Redirect note compares hostnames, not a lookalike-prone substring.
     assert 'includes("://"' not in js
     assert "new URL(data.meta.final_url).hostname" in js
+
+
+# ------------------------------------------- 2026-12-31 round-3 audit
+def test_spf_first_all_mechanism_decides():
+    # +all first: the later -all is unreachable, this authorises everyone.
+    f = _by_id(checks.check_dns(["v=spf1 +all -all"], [], []))["spf"]
+    assert f.status == "fail" and f.points == 1
+    # -all first: later mechanisms are unreachable, not a false fail.
+    f = _by_id(checks.check_dns(["v=spf1 -all ip4:0.0.0.0/0"], [], []))["spf"]
+    assert f.status == "pass" and f.points == 7
+    f = _by_id(checks.check_dns(["v=spf1 ?all"], [], []))["spf"]
+    assert f.status == "warn"
+
+
+def test_csp_script_src_elem_unsafe_inline_is_weak():
+    f = _by_id(checks.check_headers(
+        {"Content-Security-Policy":
+         "default-src 'self'; script-src-elem 'unsafe-inline'"}))["csp"]
+    assert f.status == "warn" and f.points == 5
+
+
+def test_csp_report_only_is_not_enforced():
+    f = _by_id(checks.check_headers(
+        {"Content-Security-Policy-Report-Only": "default-src 'self'"}))["csp"]
+    assert "report-only" in f.title and f.points == 3
+
+
+def test_permissions_policy_needs_powerful_feature_restricted():
+    f = _by_id(checks.check_headers(
+        {"Permissions-Policy": "interest-cohort=()"}))["permissions"]
+    assert f.points == 1  # present, but camera/mic/geo unrestricted
+    f = _by_id(checks.check_headers(
+        {"Permissions-Policy": 'camera=(self "https://example.com")'}))["permissions"]
+    assert f.status == "pass"
+
+
+def test_unobserved_headers_and_dns_are_unknown_not_missing():
+    f = checks.check_headers({}, observed=False)
+    assert len(f) == 1 and f[0].id == "headers-unknown" and f[0].max_points == 35
+    f = _by_id(checks.check_dns([], [], [], unknown={"spf", "dmarc", "caa"}))
+    assert all("could not be checked" in f[k].title for k in ("spf", "dmarc", "caa"))
+
+
+def test_security_txt_needs_real_contact_uri_and_no_html():
+    assert not scanner.security_txt_ok(b"Contact: x\n", "text/plain")
+    assert not scanner.security_txt_ok(
+        b"<!doctype html>\nContact: mailto:a@example.com\n", "text/plain")
+    assert scanner.security_txt_ok(
+        b"Contact: https://example.com/security\nExpires: 2027-12-31T00:00:00Z\n",
+        "text/plain")
+
+
+def test_http_redirect_must_stay_on_same_site():
+    assert scanner._redirects_to_https("https://www.example.com/", "example.com")
+    assert scanner._redirects_to_https("https://example.com/", "www.example.com")
+    assert not scanner._redirects_to_https("https://evil.example/", "example.com")
+    assert not scanner._redirects_to_https("https://example.com.evil.example/", "example.com")
+    assert not scanner._redirects_to_https("/login", "example.com")
+
+
+def test_x_powered_by_version_leak_flagged():
+    f = _by_id(checks.check_exposure(
+        security_txt=True, server_banner="cloudflare",
+        powered_by="PHP/8.1.2"))["server-banner"]
+    assert f.status == "warn" and "X-Powered-By" in f.what
+
+
+def test_dns_records_caa_climbs_to_parent_and_reports_unknown(monkeypatch):
+    from app import doh
+    def fake_doh(name, rtype):
+        if rtype == "CAA" and name == "example.com":
+            return ['0 issue "letsencrypt.org"']
+        if rtype == "TXT" and name.startswith("_dmarc"):
+            raise OSError("SERVFAIL")
+        return []
+    monkeypatch.setattr(doh, "doh_query", fake_doh)
+    # Plain-DNS fallback must also fail for the DMARC lookup to be unknown.
+    import dns.resolver
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve",
+                        lambda self, *a, **k: (_ for _ in ()).throw(
+                            dns.exception.Timeout()))
+    txt, dmarc, caa, note, unknown = scanner.dns_records("www.example.com")
+    assert caa == ['0 issue "letsencrypt.org"']  # inherited from parent
+    assert unknown == {"dmarc"} and note
+
+
+def test_refresh_bypasses_cache_but_not_rate_limit(client):
+    c, main = client
+    calls = []
+    with patch.object(main, "scan", side_effect=lambda d: calls.append(d) or
+                      {"domain": d, "score": 1}):
+        assert c.post("/api/scan", json={"domain": "example.com"}).status_code == 200
+        assert c.post("/api/scan", json={"domain": "example.com"}).status_code == 200
+        assert len(calls) == 1  # second was a cache hit
+        assert c.post("/api/scan", json={"domain": "example.com",
+                                         "refresh": True}).status_code == 200
+        assert len(calls) == 2  # refresh re-scanned
+
+
+def test_robots_txt_served(client):
+    c, _main = client
+    res = c.get("/robots.txt")
+    assert res.status_code == 200 and "Disallow: /api/" in res.text

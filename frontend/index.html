@@ -6,6 +6,13 @@
 <title>ShieldPosture — Know your site's security grade</title>
 <meta name="description" content="Defensive, read-only website security posture scanner: HTTPS/TLS, security headers, cookies, DNS email authentication. Grade A–F with fixes.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%9B%A1%3C/text%3E%3C/svg%3E">
+<link rel="canonical" href="https://shieldposture.onrender.com/">
+<meta name="theme-color" content="#070b12">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ShieldPosture — Know your site's security grade">
+<meta property="og:description" content="Defensive, read-only website security posture scanner. Grade A–F with a fix for every finding.">
+<meta property="og:url" content="https://shieldposture.onrender.com/">
+<meta name="twitter:card" content="summary">
 <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -51,6 +58,7 @@
         <p id="result-note" class="muted"></p>
         <div id="categories" class="categories"></div>
         <button id="export" type="button" class="ghost">Export JSON</button>
+        <button id="rescan" type="button" class="ghost">Re-scan fresh</button>
       </div>
     </div>
     <div id="findings" class="findings"></div>
@@ -77,8 +85,9 @@
 </main>
 
 <footer>
-  <p>ShieldPosture · built by Md Irfan Mahmud · defensive (blue-team) configuration audit ·
-  scan only sites you own or are authorised to test.</p>
+  <p>ShieldPosture · built by <a href="https://github.com/mdirfanmahmud537">Md Irfan Mahmud</a> ·
+  <a href="https://github.com/mdirfanmahmud537/ShieldPosture">source on GitHub</a> ·
+  defensive (blue-team) configuration audit · scan only sites you own or are authorised to test.</p>
 </footer>
 <script src="/static/app.js"></script>
 </body>

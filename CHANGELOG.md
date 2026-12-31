@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.1.3 — 2026-12-31 (round-3 audit: 10/10 pass)
+
+- **Scoring false passes fixed:** SPF is now order-aware (`+all -all`
+  authorises everyone; `-all` first makes later mechanisms unreachable,
+  `?all` is neutral); CSP `script-src-elem`/`script-src-attr`
+  `unsafe-inline` no longer hides behind a strict `script-src`, and a
+  report-only CSP is labelled not-enforced instead of missing;
+  Permissions-Policy only passes when camera/microphone/geolocation is
+  actually restricted (`interest-cohort=()` earns no such credit);
+  `security.txt` needs a real `Contact:` URI (mailto/https/tel) and an
+  HTML soft-404 served as text/plain no longer passes; the legacy
+  `/security.txt` location is checked as a fallback; `X-Powered-By`
+  version leaks are flagged alongside the Server banner; SameSite=None
+  without Secure is called out.
+- **Honesty:** a failed homepage fetch now reports headers as unknown
+  (not "missing"), a failed DNS lookup reports SPF/DMARC/CAA as unknown
+  (not "missing"), and a failed security.txt fetch is unknown too.
+  CAA lookups climb to the parent domain (RFC 8659), so subdomains
+  inherit CAA credit; an empty DoH answer is trusted instead of
+  re-asking plain DNS. The HTTP→HTTPS probe only counts redirects that
+  stay on the same site (apex/www), not to someone else's HTTPS.
+- **Privacy/robustness:** redirect chains and final URLs in reports no
+  longer include query strings (signed tokens; reports are cached and
+  shared). DoH never follows redirects away from its fixed endpoint.
+  Proxy CONNECT requires a real 2xx status. 101 responses have no body
+  to wait for. Shared rate-limit/cache tables are lock-guarded against
+  concurrent scans; cache TTL runs from scan completion.
+- **API/UI:** `refresh: true` re-scans past the 1-hour cache (still
+  rate-limited) with a "Re-scan fresh" button; scan timeout raised to
+  90 s with a "free server may be waking up" hint after 8 s;
+  `/robots.txt` served; Open Graph/canonical meta; focus-visible styles.
+  Dependencies get upper bounds; GitHub Actions runs the test suite.
+  Tests: 121 → 132. Sample scans re-run with this build (scores
+  unchanged: 77/C, 77/C, 72/C).
+
 ## 0.1.2 — 2026-12-31 (security bug audit)
 
 - **SSRF:** special-purpose ranges that `ipaddress` reports as global are

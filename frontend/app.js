@@ -23,18 +23,26 @@ function statusClass(s) {
   return ["pass", "warn", "fail", "info"].includes(s) ? s : "info";
 }
 
-async function runScan(domain) {
+async function runScan(domain, refresh = false) {
   const seq = ++scanSeq;
   btn.disabled = true;
+  document.getElementById("rescan").disabled = true;
   document.querySelectorAll(".chip").forEach(c => (c.disabled = true));
   statusEl.textContent = "Scanning " + domain + " — public, read-only checks…";
+  // Free-tier hosting sleeps when idle; say so instead of looking stuck.
+  const wakeTimer = setTimeout(() => {
+    if (seq === scanSeq) {
+      statusEl.textContent = "Still scanning " + domain +
+        " — the free server may be waking up (first visit can take ~50s)…";
+    }
+  }, 8000);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
+  const timer = setTimeout(() => controller.abort(), 90000);
   try {
     const res = await fetch("/api/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ domain }),
+      body: JSON.stringify({ domain, refresh }),
       signal: controller.signal,
     });
     const text = await res.text();
@@ -56,8 +64,10 @@ async function runScan(domain) {
     resultEl.classList.add("hidden");
   } finally {
     clearTimeout(timer);
+    clearTimeout(wakeTimer);
     if (seq === scanSeq) {
       btn.disabled = false;
+      document.getElementById("rescan").disabled = false;
       document.querySelectorAll(".chip").forEach(c => (c.disabled = false));
     }
   }
@@ -133,6 +143,11 @@ document.querySelectorAll(".chip").forEach(chip =>
     input.value = chip.dataset.domain;
     runScan(chip.dataset.domain);
   }));
+
+document.getElementById("rescan").addEventListener("click", () => {
+  // Bypass the 1-hour result cache after fixing a header.
+  if (lastResult) runScan(lastResult.domain, true);
+});
 
 document.getElementById("export").addEventListener("click", () => {
   if (!lastResult) return;

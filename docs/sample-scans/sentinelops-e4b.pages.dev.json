@@ -69,11 +69,11 @@
     {
       "id": "cert-expiry",
       "category": "tls",
-      "title": "Certificate valid for 84 more days",
+      "title": "Certificate valid for 83 more days",
       "status": "pass",
       "points": 4,
       "max_points": 4,
-      "what": "Expires in 84 days.",
+      "what": "Expires in 83 days.",
       "why": "Plenty of margin before expiry.",
       "fix": "",
       "snippet": ""
@@ -157,7 +157,7 @@
       "status": "pass",
       "points": 3,
       "max_points": 3,
-      "what": "Browser features (camera, mic, geolocation) are restricted.",
+      "what": "Browser features restricted: camera, microphone, geolocation.",
       "why": "Restricting powerful browser features limits damage from injected content.",
       "fix": "",
       "snippet": ""
@@ -217,10 +217,10 @@
       "status": "warn",
       "points": 0,
       "max_points": 3,
-      "what": "No /.well-known/security.txt found.",
+      "what": "No /.well-known/security.txt (or legacy /security.txt) found.",
       "why": "A contact path turns found vulnerabilities into private reports.",
-      "fix": "Publish a security.txt with a contact address.",
-      "snippet": "Contact: mailto:security@yourdomain.com\nExpires: 2027-01-01T00:00:00Z"
+      "fix": "Publish a security.txt with a contact address and an Expires date about a year ahead; renew it yearly.",
+      "snippet": "Contact: mailto:security@yourdomain.com\nExpires: 2027-12-31T00:00:00Z"
     },
     {
       "id": "server-banner",
@@ -238,8 +238,8 @@
   "meta": {
     "resolved_ips": [
       "172.66.44.130",
-      "172.66.47.126",
       "2606:4700:310c::ac42:2c82",
+      "172.66.47.126",
       "2606:4700:310c::ac42:2f7e"
     ],
     "final_url": "https://sentinelops-e4b.pages.dev/",
@@ -250,9 +250,9 @@
     "fetch_error": "",
     "dns_note": "",
     "tls_version": "TLSv1.3",
-    "cert_days_until_expiry": 84,
+    "cert_days_until_expiry": 83,
     "issuer": "Let's Encrypt",
-    "scanned_at": "2026-12-30T15:26:07.333582+00:00",
+    "scanned_at": "2026-12-31T17:09:10.092141+00:00",
     "note": "Configuration score from public, read-only checks. Not a penetration test and not a guarantee of security."
   }
 }

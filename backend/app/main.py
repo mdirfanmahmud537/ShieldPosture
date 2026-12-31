@@ -13,7 +13,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,7 +23,7 @@ from .validation import ScanError, normalize_domain
 # Interactive API docs are disabled: this is a public security tool, and
 # /docs + /openapi.json only add attack surface (and a CDN-loaded Swagger
 # UI that our own CSP would block anyway).
-app = FastAPI(title="ShieldPosture", version="0.1.2",
+app = FastAPI(title="ShieldPosture", version="0.1.3",
               description="Defensive website security posture scanner (read-only public checks).",
               docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -54,6 +54,9 @@ CACHE_TTL = 3600
 CACHE_MAX = 500  # bound memory: evict expired/oldest beyond this
 HITS_MAX = 10000  # bound rate-limit table memory
 _scan_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SCANS)
+# Scans run in a threadpool; guard the shared rate-limit/cache tables so
+# concurrent scans cannot mutate them mid-iteration.
+_state_lock = threading.Lock()
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -73,6 +76,10 @@ SECURITY_HEADERS = {
 
 class ScanRequest(BaseModel):
     domain: str = Field(..., max_length=2048, examples=["example.com"])
+    # refresh=True bypasses the 1h result cache (e.g. right after fixing
+    # a header). It still consumes the rate limit and a scan slot, so it
+    # cannot be used to amplify load on a target.
+    refresh: bool = False
 
 
 class BodyLimitMiddleware:
@@ -143,7 +150,7 @@ def _client_ip(request: Request) -> str:
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "service": "shieldposture", "version": "0.1.2"}
+    return {"status": "ok", "service": "shieldposture", "version": "0.1.3"}
 
 
 @app.post("/api/scan")
@@ -154,8 +161,9 @@ def api_scan(payload: ScanRequest, request: Request):
     except ScanError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)},
                             headers={"Cache-Control": "no-store"})
-    cached = _cache.get(key)
-    if cached and now - cached[0] < CACHE_TTL:
+    with _state_lock:
+        cached = _cache.get(key)
+    if not payload.refresh and cached and now - cached[0] < CACHE_TTL:
         # Cache hits consume neither the rate limit nor a scan slot.
         return JSONResponse(content=cached[1],
                             headers={"Cache-Control": "no-store"})
@@ -166,25 +174,26 @@ def api_scan(payload: ScanRequest, request: Request):
                                       "Cache-Control": "no-store"},
             content={"error": "The scanner is busy. Wait a few seconds and try again."})
     try:
-        client_ip = _client_ip(request)
-        if len(_hits) >= HITS_MAX:  # bound memory from many distinct IPs
-            for ip in [ip for ip, w in _hits.items()
-                       if not w or now - w[-1] > 60]:
-                del _hits[ip]
-            if client_ip not in _hits and len(_hits) >= HITS_MAX:
+        with _state_lock:
+            client_ip = _client_ip(request)
+            if len(_hits) >= HITS_MAX:  # bound memory from many distinct IPs
+                for ip in [ip for ip, w in _hits.items()
+                           if not w or now - w[-1] > 60]:
+                    del _hits[ip]
+                if client_ip not in _hits and len(_hits) >= HITS_MAX:
+                    return JSONResponse(
+                        status_code=429, headers={"Retry-After": "60",
+                                                  "Cache-Control": "no-store"},
+                        content={"error": "Rate limit reached. Wait a minute and try again."})
+            window = _hits[client_ip]
+            while window and now - window[0] > 60:
+                window.popleft()
+            if len(window) >= RATE_LIMIT:
                 return JSONResponse(
                     status_code=429, headers={"Retry-After": "60",
                                               "Cache-Control": "no-store"},
                     content={"error": "Rate limit reached. Wait a minute and try again."})
-        window = _hits[client_ip]
-        while window and now - window[0] > 60:
-            window.popleft()
-        if len(window) >= RATE_LIMIT:
-            return JSONResponse(
-                status_code=429, headers={"Retry-After": "60",
-                                          "Cache-Control": "no-store"},
-                content={"error": "Rate limit reached. Wait a minute and try again."})
-        window.append(now)
+            window.append(now)
 
         try:
             result = scan(payload.domain)
@@ -197,17 +206,26 @@ def api_scan(payload: ScanRequest, request: Request):
                 status_code=502, headers={"Cache-Control": "no-store"},
                 content={"error": "The scan could not be completed. "
                                   "Check the domain and try again."})
-        if len(_cache) >= CACHE_MAX:
-            for old_key in [k for k, (t, _) in _cache.items()
-                            if now - t >= CACHE_TTL]:
-                del _cache[old_key]
-            while len(_cache) >= CACHE_MAX:
-                _cache.pop(next(iter(_cache)))
-        _cache[key] = (now, result)
+        with _state_lock:
+            # Timestamp at completion, not request start, so the TTL is
+            # a full hour from when the result was actually produced.
+            done = time.monotonic()
+            if len(_cache) >= CACHE_MAX:
+                for old_key in [k for k, (t, _) in _cache.items()
+                                if done - t >= CACHE_TTL]:
+                    del _cache[old_key]
+                while len(_cache) >= CACHE_MAX:
+                    _cache.pop(next(iter(_cache)))
+            _cache[key] = (done, result)
         return JSONResponse(content=result,
                             headers={"Cache-Control": "no-store"})
     finally:
         _scan_slots.release()
+
+
+@app.get("/robots.txt")
+def robots() -> PlainTextResponse:
+    return PlainTextResponse("User-agent: *\nAllow: /\nDisallow: /api/\n")
 
 
 @app.get("/")

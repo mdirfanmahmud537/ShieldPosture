@@ -24,7 +24,7 @@ MAX_BODY = 256 * 1024
 MAX_HEADERS = 64 * 1024
 MAX_INTERIM = 10  # 1xx responses tolerated before the real one
 MAX_REDIRECTS = 5
-USER_AGENT = "ShieldPosture/0.1.2 (+defensive configuration audit; public checks only)"
+USER_AGENT = "ShieldPosture/0.1.3 (+defensive configuration audit; public checks only)"
 
 
 def _read_response(sock: socket.socket,
@@ -91,7 +91,7 @@ def _read_response(sock: socket.socket,
         else:
             headers[name] = value
 
-    if headers_only or status in (204, 304):
+    if headers_only or status in (101, 204, 304):  # 101 has no HTTP body
         return status, headers, set_cookies, b""
 
     def recv_body(n: int) -> bytes:
@@ -184,7 +184,9 @@ def _connect(ip: str, port: int) -> socket.socket:
             if not chunk:
                 break
             response += chunk
-        if b" 200" not in response.split(b"\r\n", 1)[0]:
+        status_line = response.split(b"\r\n", 1)[0].split()
+        if len(status_line) < 2 or not status_line[1].isdigit() \
+                or not 200 <= int(status_line[1]) < 300:
             sock.close()
             raise OSError("Proxy CONNECT failed.")
         sock.settimeout(TIMEOUT)
@@ -238,7 +240,9 @@ def fetch(scheme: str, host: str, path: str = "/") -> dict:
                 last_exc = exc
         else:
             raise last_exc or ScanError("Could not connect.")
-        chain.append(f"{cur_scheme}://{cur_host}{cur_path} -> {status}")
+        # Path only, never the query: redirect targets can carry signed
+        # tokens, and this report is cached and shared between scanners.
+        chain.append(f"{cur_scheme}://{cur_host}{cur_path.split('?', 1)[0]} -> {status}")
         location = headers.get("location")
         if status in (301, 302, 303, 307, 308) and location:
             nxt = urljoin(f"{cur_scheme}://{cur_host}{cur_path}", location)
@@ -256,10 +260,10 @@ def fetch(scheme: str, host: str, path: str = "/") -> dict:
             if cur_scheme == "https" and parsed.scheme == "http":
                 # Downgrade: grade the HTTPS response we already have instead
                 # of following onto plaintext and scoring that as the site.
-                chain.append(f"downgrade to {nxt} not followed")
+                chain.append(f"downgrade to http://{parsed.hostname or ''} not followed")
                 return {"status": status, "headers": headers, "cookies": cookies,
                         "body": body, "chain": chain, "final_host": cur_host,
-                        "final_scheme": cur_scheme, "final_path": cur_path}
+                        "final_scheme": cur_scheme, "final_path": cur_path.split("?", 1)[0]}
             cur_scheme = parsed.scheme
             cur_host = normalize_domain(parsed.hostname or "")
             cur_path = parsed.path or "/"
@@ -268,7 +272,7 @@ def fetch(scheme: str, host: str, path: str = "/") -> dict:
             continue
         return {"status": status, "headers": headers, "cookies": cookies,
                 "body": body, "chain": chain, "final_host": cur_host,
-                "final_scheme": cur_scheme, "final_path": cur_path}
+                "final_scheme": cur_scheme, "final_path": cur_path.split("?", 1)[0]}
     raise ScanError("Too many redirects.")
 
 
@@ -335,24 +339,32 @@ def _fill_cert(info: dict, cert: dict) -> None:
     info["issuer"] = issuer.get("organizationName") or issuer.get("commonName") or ""
 
 
-def dns_records(host: str) -> tuple[list[str], list[str], list[str], str]:
-    """SPF/DMARC/CAA via dnspython, falling back to DNS-over-HTTPS where
-    plain DNS is blocked. Returns (txt, dmarc, caa, note)."""
+def dns_records(host: str) -> tuple[list[str], list[str], list[str], str, set]:
+    """SPF/DMARC/CAA via DNS-over-HTTPS, falling back to plain DNS only
+    when DoH itself fails (an empty DoH answer is a real "no record",
+    not a reason to ask again). Returns (txt, dmarc, caa, note, unknown)
+    where unknown names record types whose lookup failed on both paths,
+    so they are scored as unknown rather than missing. CAA is looked up
+    the way CAs do (RFC 8659 tree climb): a subdomain inherits its
+    parent domain's CAA record."""
     from .doh import doh_query
 
-    def query(name: str, rtype: str) -> list[str]:
+    def query(name: str, rtype: str) -> tuple[list[str], bool]:
+        """(records, lookup_ok). lookup_ok=False only on real failure."""
         try:
-            result = doh_query(name, rtype)
-            if result:
-                return result
+            return doh_query(name, rtype), True
         except Exception:
             pass
         try:
+            import dns.exception
             import dns.resolver
 
             resolver = dns.resolver.Resolver()
             resolver.lifetime = 2.0
-            answers = resolver.resolve(name, rtype)
+            try:
+                answers = resolver.resolve(name, rtype)
+            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+                return [], True  # genuinely absent
             out = []
             for rdata in answers:
                 if rtype == "TXT":
@@ -361,33 +373,60 @@ def dns_records(host: str) -> tuple[list[str], list[str], list[str], str]:
                     out.append(f'{rdata.flags} {rdata.tag.decode()} "{rdata.value.decode()}"')
                 else:
                     out.append(rdata.to_text())
-            return out
+            return out, True
         except Exception:
-            return []
+            return [], False
+
+    def caa_lookup() -> tuple[list[str], bool]:
+        labels = host.split(".")
+        # Climb towards the registrable domain (stop at two labels so we
+        # never query a bare public suffix such as "dev" or "co.uk").
+        for i in range(len(labels) - 1):
+            name = ".".join(labels[i:])
+            if len(name.split(".")) < 2:
+                break
+            records, ok = query(name, "CAA")
+            if records or not ok:
+                return records, ok
+        return [], True
 
     # The three lookups are independent; run them together so a slow DNS
     # path costs one timeout, not three in sequence.
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        txt, dmarc, caa = pool.map(
-            lambda args: query(*args),
-            [(host, "TXT"), (f"_dmarc.{host}", "TXT"), (host, "CAA")])
-    return txt, dmarc, caa, ""
+        f_txt = pool.submit(query, host, "TXT")
+        f_dmarc = pool.submit(query, f"_dmarc.{host}", "TXT")
+        f_caa = pool.submit(caa_lookup)
+        (txt, txt_ok), (dmarc, dmarc_ok), (caa, caa_ok) = (
+            f_txt.result(), f_dmarc.result(), f_caa.result())
+    unknown = {name for name, ok in
+               (("spf", txt_ok), ("dmarc", dmarc_ok), ("caa", caa_ok))
+               if not ok}
+    note = ("Some DNS lookups failed; those checks are reported as unknown."
+            if unknown else "")
+    return txt, dmarc, caa, note, unknown
 
 
 def security_txt_ok(body: bytes, content_type: str = "") -> bool:
-    """A real security.txt (RFC 9116): not an HTML soft-404, a Contact with
-    an actual value, and not past its Expires date when one is given."""
+    """A real security.txt (RFC 9116): not an HTML soft-404, a Contact
+    that is an actual URI (mailto:/https:/tel:), and not past its
+    Expires date when one is given."""
     if "text/html" in (content_type or "").lower():
         return False
+    text = body.decode("utf-8", "replace")
+    if text.lstrip().lower().startswith(("<!doctype", "<html")):
+        return False  # soft-404 page served as text/plain
     contact = False
-    for line in body.decode("utf-8", "replace").splitlines():
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
         name, sep, value = line.partition(":")
         if not sep:
             continue
         name, value = name.strip().lower(), value.strip()
-        if name == "contact" and value:
+        if name == "contact" and value.lower().startswith(
+                ("mailto:", "https://", "tel:")):
             contact = True
         elif name == "expires" and value:
             try:
@@ -401,6 +440,21 @@ def security_txt_ok(body: bytes, content_type: str = "") -> bool:
     return contact
 
 
+def _redirects_to_https(location: str, domain: str) -> bool:
+    """True only if an HTTP response redirects to HTTPS on the same site
+    (the domain itself, a subdomain, or its parent — the usual www/apex
+    pair). Redirecting to https://someone-else.example is not this
+    site serving HTTPS."""
+    if not location:
+        return False
+    parsed = urlparse(urljoin(f"http://{domain}/", location.strip()))
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return (host == domain or host.endswith("." + domain)
+            or domain.endswith("." + host))
+
+
 def scan(raw_domain: str) -> dict:
     domain = normalize_domain(raw_domain)
     ips = resolve_public_ips(domain)
@@ -411,9 +465,9 @@ def scan(raw_domain: str) -> dict:
         try:
             status, headers, _, _ = _fetch_once("http", domain, ip, "/",
                                                 headers_only=True)
-            location = headers.get("location", "").strip().lower()
             http_redirects = (status in (301, 302, 303, 307, 308)
-                              and location.startswith("https://"))
+                              and _redirects_to_https(
+                                  headers.get("location", ""), domain))
             break
         except (socket.timeout, ssl.SSLError, OSError):
             continue
@@ -440,14 +494,19 @@ def scan(raw_domain: str) -> dict:
             return None, str(exc)
 
     def _sectxt():
-        try:
-            res = fetch("https", domain, "/.well-known/security.txt")
-            if res["status"] != 200:
-                return False
-            return security_txt_ok(res["body"],
-                                   res["headers"].get("content-type", ""))
-        except (ScanError, socket.timeout, ssl.SSLError, OSError):
-            return False
+        # Well-known location first, legacy /security.txt as fallback
+        # (RFC 9116). None = fetch failed (unknown), False = absent.
+        saw_answer = False
+        for path in ("/.well-known/security.txt", "/security.txt"):
+            try:
+                res = fetch("https", domain, path)
+            except (ScanError, socket.timeout, ssl.SSLError, OSError):
+                continue
+            saw_answer = True
+            if res["status"] == 200 and security_txt_ok(
+                    res["body"], res["headers"].get("content-type", "")):
+                return True
+        return False if saw_answer else None
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_tls, f_home, f_sec, f_dns = (pool.submit(_tls), pool.submit(_home),
@@ -456,7 +515,7 @@ def scan(raw_domain: str) -> dict:
         tls = f_tls.result()
         homepage, fetch_error = f_home.result()
         security_txt = f_sec.result()
-        txt, dmarc, caa, dns_note = f_dns.result()
+        txt, dmarc, caa, dns_note, dns_unknown = f_dns.result()
 
     headers = homepage["headers"] if homepage else {}
     cookies = checks.parse_cookie_flags(homepage["cookies"]) if homepage else []
@@ -469,12 +528,14 @@ def scan(raw_domain: str) -> dict:
         cert_valid=tls["cert_valid"], days_until_expiry=tls["days_until_expiry"],
         tls_version=tls["tls_version"], hostname_ok=tls["hostname_ok"],
         issuer=tls["issuer"])
-    findings += checks.check_headers(headers)
+    findings += checks.check_headers(headers, observed=observed)
     findings += checks.check_cookies(cookies, observed=observed)
-    findings += checks.check_dns(txt, dmarc, caa)
-    findings += checks.check_exposure(security_txt=security_txt,
-                                      server_banner=headers.get("server", ""),
-                                      observed=observed)
+    findings += checks.check_dns(txt, dmarc, caa, unknown=dns_unknown)
+    findings += checks.check_exposure(
+        security_txt=security_txt,
+        server_banner=headers.get("server", ""),
+        powered_by=headers.get("x-powered-by", ""),
+        observed=observed)
     result = checks.score_findings(findings)
     return {
         "domain": domain,
