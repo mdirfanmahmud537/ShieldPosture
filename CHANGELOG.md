@@ -31,7 +31,9 @@
   rate-limited) with a "Re-scan fresh" button; scan timeout raised to
   90 s with a "free server may be waking up" hint after 8 s;
   `/robots.txt` served; Open Graph/canonical meta; focus-visible styles.
-  Dependencies get upper bounds; GitHub Actions runs the test suite.
+  Dependencies get upper bounds. (A GitHub Actions workflow is prepared
+  locally but the GitHub App cannot push workflow files — it needs to
+  be added once via the GitHub web UI.)
   Tests: 121 → 132. Sample scans re-run with this build (scores
   unchanged: 77/C, 77/C, 72/C).
 
